@@ -8,7 +8,7 @@ import {codingProjectIdentity} from './coding-project.js';
 import {randomUUID} from 'node:crypto';
 import {PgParams,lockEvidence,substringPattern} from './pg-evidence.js';
 import {z} from 'zod';
-import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,bumpProjectionRevision,changedMemoryRows} from './projection-revisions.js';
 import {validateInlineCitations,SOURCE_TIME_INSTRUCTIONS,skillCatalog,type QueryInput} from '@mote/agent';
 import {MAX_MEMORY_EVIDENCE_REFERENCES,attributionContextSchema,fileEvidenceSchema,sourceContentTime,noteCapture,ProviderFailure,type CaptureRecord,type QueryResult} from '@mote/shared';
 import {hasMeaningfulAttribution} from '@mote/shared/fingerprints';
@@ -119,6 +119,9 @@ const memoryOverviewProjectionSql=`jsonb_build_object('id',id,'revision',fingerp
   CASE WHEN json#>>'{admission,attribution}'='inferred' AND json#>>'{admission,layer}'='observation'
     THEN jsonb_build_object('uncertainty',json->'uncertainty') ELSE '{}'::jsonb END`;
 type OverviewRow={id:string;created_at:Date;sort_at:number;json:Pick<Memory,'id'|'title'|'admission'|'domain'|'status'|'version'|'tier'|'kind'|'coding'|'scopeRefs'|'supersededBy'>&{revision:string;evidenceCount:number};context_priority:Memory['contextPriority']};
+function memorySearchConditions(query:string|undefined,p:PgParams){
+  return query?.trim()?query.trim().split(/\s+/u).slice(0,12).map(term=>'search_text ILIKE '+p.bind(substringPattern(term))):[];
+}
 const memoryCursorSchema=z.object({sortAt:z.number().int(),at:z.string().datetime({offset:true}),id:z.string().uuid()}).strict();
 function encodeMemoryCursor(row:Pick<OverviewRow,'id'|'created_at'|'sort_at'>,order:'created'|'event'='event'){
   return Buffer.from(JSON.stringify({...(order==='created'?{}:{sortAt:row.sort_at}),at:row.created_at.toISOString(),id:row.id})).toString('base64url');
@@ -136,6 +139,8 @@ export interface MemoryPageOptions {
   order?:'created'|'event';cursor?:string;offset?:number;excludeWithdrawn?:boolean;includeTotal?:boolean;
   level?:'overview'|'detail';limit?:number;includeStale?:boolean;deviceId?:string;after?:string;before?:string;eventAfter?:string;eventBefore?:string;
 }
+type CorrectionStage=(records:Memory[],assert:()=>Promise<void>)=>Promise<void>;
+type CorrectionOptions={stage?:CorrectionStage;assertCurrent?:()=>Promise<void>};
 export class MemoryStore {
   readonly deletions:MemoryDeletions;
   private findMaterialEvidenceUris?:ReturnType<typeof prepareMaterialEvidenceUriLookup>;
@@ -153,7 +158,15 @@ export class MemoryStore {
   /** Read canonical originals once for this synchronous guard. Callers provide
    * only IDs; they cannot substitute their own records for current authority. */
   async readCurrentEvidence(ids:readonly string[]):Promise<MemoryRecord[]> {
-    const seen=new Set<string>(),records=await this.readEvidence([...new Set(ids)]);
+    return this.currentRecords(ids,false);
+  }
+  /** Use the canonical identity and file proof without loading display context. */
+  async currentEvidenceIds(ids:readonly string[]):Promise<Set<string>> {
+    return new Set((await this.currentRecords(ids,true)).map(record=>record.id));
+  }
+  private async currentRecords(ids:readonly string[],metadataOnly:boolean){
+    if(!ids.length)return [];
+    const seen=new Set<string>(),records=await this.readEvidence([...new Set(ids)],{metadataOnly});
     const current=await this.currentEvidenceBatch?.(records.map(record=>record.id)),materialUris=await this.materialEvidenceUris(records);
     return await asyncFilter(records,async record=>{
       if(seen.has(record.id))return false;seen.add(record.id);
@@ -216,7 +229,7 @@ export class MemoryStore {
   async dependencyIds(id:string):Promise<string[]>{return (await this.dependenciesByEvidence([id])).get(id)!;}
   async dependenciesByEvidence(ids:readonly string[]):Promise<Map<string,string[]>> {
     const selected=[...new Set(ids)];
-    return selected.length?await this.evidenceParents(selected,await this.readEvidence(selected)):new Map();
+    return selected.length?await this.evidenceParents(selected,await this.readEvidence(selected,{metadataOnly:true})):new Map();
   }
   private async evidenceParents(selected:string[],records:MemoryRecord[]){
     const parents=new Map(selected.map(id=>[id,new Set([id])]));
@@ -250,6 +263,17 @@ export class MemoryStore {
     const row=await this.store.db.get<Pick<OverviewRow,'id'|'created_at'|'sort_at'>>('SELECT id,created_at,sort_at FROM memories WHERE id=$1',[id]);
     return row?encodeMemoryCursor(row,order):null;
   }
+  async changesOutsideSearch(from:string,to:string,query?:string,deviceId?:string){
+    const ids=changedMemoryRows(this.store.db,from,to);
+    if(!ids)return false;
+    // Only these catalog predicates are stable across the recorded writes.
+    // A stale or superseded row could still have matched before the change.
+    const {conditions,p}=this.buildPageQuery({query,deviceId,includeStale:true,includeHistory:true});
+    if(!conditions.length)return false;
+    const row=await this.store.db.get<{n:number}>(`SELECT count(*) AS n FROM memories
+      WHERE id=ANY(${p.bind(ids)}::text[]) AND NOT (${conditions.join(' AND ')})`,p.values);
+    return row?.n===ids.length;
+  }
   private buildPageQuery(args:MemoryPageOptions){
     const p=new PgParams(),conditions:string[]=[];
     if(!args.includeStale)conditions.push("status<>'stale'");
@@ -280,7 +304,7 @@ export class MemoryStore {
           WHERE ${links} AND ${source}<>ALL(${p.bind(sources)}::text[]))`);
       }
     }
-    if(args.query?.trim())for(const term of args.query.trim().split(/\s+/u).slice(0,12))conditions.push('search_text ILIKE '+p.bind(substringPattern(term)));
+    conditions.push(...memorySearchConditions(args.query,p));
     if(args.deviceId||args.after||args.before){
       const mismatch:string[]=[];
       if(args.deviceId)mismatch.push("coalesce(e.value->>'deviceId','')<>"+p.bind(args.deviceId));
@@ -310,7 +334,7 @@ export class MemoryStore {
     }
     const order=byCreated?'created_at DESC,id DESC':'sort_at DESC,created_at DESC,id DESC';
     const where=(terms:string[])=>terms.length?' WHERE '+terms.join(' AND '):'';
-    return {where:where(conditions),values,pageWhere:where(pageConditions),p,byCreated,order};
+    return {conditions,where:where(conditions),values,pageWhere:where(pageConditions),p,byCreated,order};
   }
   private projectOverviewRow(row:OverviewRow){
     return {...row.json,createdAt:row.created_at.toISOString(),eventAt:new Date(row.sort_at).toISOString(),
@@ -348,12 +372,27 @@ export class MemoryStore {
       after=rows[rows.length-1].id;
     }
   }
-  async nextTimedVisibilityBoundary(nowIso:string){
+  async nextTimedVisibilityBoundary(nowIso:string,scope?:MemoryPageOptions){
+    // The global boundary covers all statuses. Keep one indexed minimum per timestamp.
+    if(scope===undefined){
+      const row=await this.store.db.get<{at:Date|null}>(`SELECT least(
+        (SELECT min(valid_from) FROM memories WHERE valid_from>$1),
+        (SELECT min(valid_until) FROM memories WHERE valid_until>$1),
+        (SELECT min(superseded_at) FROM memories WHERE superseded_by IS NOT NULL AND superseded_at>$1)
+      ) AS at`,[nowIso]);
+      return row?.at?.getTime()??Infinity;
+    }
+    // Use the same catalog membership, including every evidence link. A
+    // future start is absent from a current page but can change its order.
+    const {pageWhere,p}=this.buildPageQuery({...scope,status:'published',includeHistory:true});
+    const now=p.bind(nowIso);
+    const eligible=`${pageWhere} AND (valid_until IS NULL OR valid_until>${now})
+      AND (superseded_by IS NULL OR superseded_at>${now})`;
     const row=await this.store.db.get<{at:Date|null}>(`SELECT least(
-      (SELECT min(valid_from) FROM memories WHERE valid_from>$1),
-      (SELECT min(valid_until) FROM memories WHERE valid_until>$1),
-      (SELECT min(superseded_at) FROM memories WHERE superseded_by IS NOT NULL AND superseded_at>$1)
-    ) AS at`,[nowIso]);
+      (SELECT valid_from FROM memories ${eligible} AND valid_from>${now} ORDER BY valid_from LIMIT 1),
+      (SELECT valid_until FROM memories ${eligible} AND valid_until>${now} ORDER BY valid_until LIMIT 1),
+      (SELECT superseded_at FROM memories ${eligible} AND superseded_by IS NOT NULL AND superseded_at>${now} ORDER BY superseded_at LIMIT 1)
+    ) AS at`,p.values);
     return row?.at?.getTime()??Infinity;
   }
   async page(args:MemoryPageOptions={}){
@@ -695,7 +734,8 @@ export class MemoryStore {
     });
   }
   /** An explicit owner correction is original user evidence, never an automatic model overwrite. */
-  async correct(id:string,raw:unknown,stage?: (records:Memory[],assert:()=>Promise<void>)=>Promise<void>,identity?:{noteId:string;memoryId:string;at:string},committed?:()=>void){
+  async correct(id:string,raw:unknown,options:CorrectionStage|CorrectionOptions={},identity?:{noteId:string;memoryId:string;at:string},committed?:()=>void){
+    const {stage,assertCurrent}:CorrectionOptions=typeof options==='function'?{stage:options}:options;
     const input=z.object({contextPriority:z.literal('standing').nullable().optional(),version:z.number().int().positive(),title:z.string().trim().min(1),statement:z.string().trim().min(1),uncertainty:z.string().default(''),validFrom:z.string().datetime({offset:true}).optional(),validUntil:z.string().datetime({offset:true}).optional()}).strict().parse(raw);
     const original=await this.get(id);if(input.contextPriority==='standing'&&original.admission.layer!=='memory')throw new StoreError('Standing context requires selected memory',400);if(original.version!==input.version||original.supersededBy)throw new StoreError('Memory changed; refresh before correcting',409);
     if(input.validUntil&&Date.parse(input.validFrom??new Date().toISOString())>=Date.parse(input.validUntil))throw new StoreError('Correction validity dates are reversed',400);
@@ -712,6 +752,9 @@ export class MemoryStore {
       saved={id:memoryId,version:1,contextPriority:input.contextPriority===undefined?original.contextPriority:input.contextPriority??undefined,domain:original.domain,scopeRefs:original.scopeRefs,coding:original.coding?{...original.coding,validation:'user_confirmed'}:undefined,tier:original.tier,kind:original.kind,eventTime:original.eventTime,title:input.title,statement:input.statement+' ['+noteId+']',uncertainty:input.uncertainty,validFrom:input.validFrom??now,validUntil:input.validUntil,evidenceIds:[noteId],evidence:[reference(evidence,{offset:0,length:text.length,quote:text})],createdAt:now,status:'published',model:'owner',runId:'owner-correction:'+noteId,skillVersion:'owner-correction@1',admission:{layer:original.admission.layer,reason:'Explicit owner correction',scope:original.admission.scope,attribution:'user'},fingerprint:sha256(JSON.stringify([id,current.fingerprint,input,noteId])),relations:[{kind:'supersedes',memoryId:id,fingerprint:current.fingerprint,version:current.version}],correction:{memoryId:id,fingerprint:current.fingerprint,noteId}};
       current.supersededBy=memoryId;current.supersededAt=saved.validFrom;current.version=current.version+1;current.updatedAt=now;
       if(persist){
+        // Recheck the workbench scope under the ledger and card locks. A
+        // denial rolls back the correction note in the same transaction.
+        if(assertCurrent)await assertCurrent();
         await insertMemoryRow(this.store.db,memoryId,now,memorySchema.parse(saved));
         await insertEvidenceLink(this.store.db,EVIDENCE_LINK_OWNER.memory,memoryId,EVIDENCE_LINK_TARGET.item,noteId,EVIDENCE_LINK_ROLE.evidence,'{}',now,{ignore:true});
         const upd=await updateMemoryRowJson(this.store.db,id,current,current.createdAt);
@@ -780,7 +823,11 @@ export function openEvidenceMemoryRecords(store:Store,materials?:MaterialStore,f
     if(!remaining.length)return current;
     const chunks=await files?.currentEvidenceIds(remaining);
     const captures=await store.currentEvidenceIds(remaining);
-    for(const id of remaining)if(chunks?.has(id)||captures.has(id)||await files?.readableFile(id)===id)current.add(id);
+    for(const id of remaining)if(chunks?.has(id)||captures.has(id))current.add(id);
+    const unresolved=remaining.filter(id=>!current.has(id));
+    if(files&&unresolved.length){
+      for(const [id,parent] of await files.fileAccessForEvidence(unresolved))if(parent===id)current.add(id);
+    }
     return current;
   });
 }

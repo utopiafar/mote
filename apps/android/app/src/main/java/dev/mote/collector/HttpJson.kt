@@ -20,7 +20,7 @@ object HttpJson {
     fun get(url: String, token: String? = null, headers: Map<String, String> = emptyMap()): Pair<Int, JSONObject?> = request("GET", url, null, token, headers = headers)
     fun request(method: String, url: String, body: JSONObject?, token: String? = null, maxResponseBytes: Int = 256 * 1024, headers: Map<String, String> = emptyMap()): Pair<Int, JSONObject?> =
         requestBytes(method, url, body?.toString()?.toByteArray(Charsets.UTF_8), token, "application/json", maxResponseBytes, headers)
-    fun requestBytes(method: String, url: String, body: ByteArray?, token: String? = null, contentType: String = "application/json", maxResponseBytes: Int = 256 * 1024, headers: Map<String, String> = emptyMap(), sendingContext: Context? = null, media: Boolean = false): Pair<Int, JSONObject?> {
+    fun requestBytes(method: String, url: String, body: ByteArray?, token: String? = null, contentType: String = "application/json", maxResponseBytes: Int = 256 * 1024, headers: Map<String, String> = emptyMap(), sendingContext: Context? = null, media: Boolean = false, oneShot: Boolean = false): Pair<Int, JSONObject?> {
         val started = System.nanoTime()
         runCatching { onRequest?.invoke() }
         TransferRequestGuard.check()
@@ -33,7 +33,7 @@ object HttpJson {
         }
         try {
             val call = SyncHttpClient.newCall(method, url, requestHeaders, body, contentType, meterUpload = meter,
-                collectorSending = sendingContext != null, maxResponseBytes = maxResponseBytes)
+                collectorSending = sendingContext != null, maxResponseBytes = maxResponseBytes, oneShot = oneShot)
             val settings = sendingContext?.let(::Settings)
             val policy = settings?.read()
             return TransferRequestGuard.within({

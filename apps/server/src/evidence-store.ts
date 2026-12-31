@@ -41,7 +41,8 @@ import {ManagedPostgresRuntime,type ManagedPostgresOptions} from './pg-runtime.j
 import {installPgEpoch8Schema,verifyVaultIdentity} from './pg-schema.js';
 import {centralOcrState,centralOcrStatusSql} from './plugins/central-ocr-state.js';
 import {privateDirectory} from './private-storage.js';
-import {bumpProjectionRevision,projectionFence,LIBRARY_REVISION,IDEAS_BASE_REVISION,MEMORY_RESULTS_REVISION,CONNECTIONS_REVISION,PLUGIN_BUILDS_REVISION} from './projection-revisions.js';
+import {bumpDeviceContactRevision,bumpProjectionRevision,projectionFence,workspaceProjectionFence,
+  LIBRARY_REVISION,IDEAS_BASE_REVISION,MEMORY_RESULTS_REVISION,CONNECTIONS_REVISION,PLUGIN_BUILDS_REVISION} from './projection-revisions.js';
 import {StorageLedger,type StorageMeters} from './storage-ledger.js';
 import {StoreError} from './store-error.js';
 import {vaultStorageMeters} from './vault-storage-meters.js';
@@ -155,6 +156,7 @@ export function checkCaptureText(value:unknown):void{
 }
 
 type Ack={id:string;duplicate:boolean;blobHash:string|null;indexingStatus:string};
+type MemoryPin={version?:number;fingerprint:string};
 type CaptureRow={id:string;search_text:string;payload_json:CaptureInput;created_at:Date;asset_hash:string|null;mime:CaptureRecord['imageMime'];
   index_status:CaptureRecord['indexingStatus'];summary:string|null;fingerprint:string;original_fingerprint:string|null;
   deleted_at:Date|null;observation_key:string;ocr_result?:string;ocr_kind?:string;file_index?:string;central_ocr_status?:NonNullable<CaptureInput['ocr']>['status']};
@@ -607,6 +609,27 @@ export class EvidenceStore {
     return row&&hydrateRawUiTree(this.db,row.payload_json);
   }
   evidenceMetadata(ids:readonly string[]){return this.records(ids,true);}
+  /** Exact dependency identities. A retained revision still needs its own
+   * block binding, even if other anchors from the same Material are current. */
+  async contextDependencyRows(selected:readonly string[],{materials,files,historical}:{materials:boolean;files:boolean;historical:boolean}){
+    const encoded=JSON.stringify(selected),db=this.db;
+    const anchors=materials?await db.all(`SELECT e.content_text AS id,e.item_id AS material_id,e.revision,(e.metadata_json#>>'{block_id}') AS block_id FROM jsonb_array_elements_text($1::jsonb) wanted
+      JOIN material_state e ON e.id='me:'||wanted.value AND e.kind='material_evidence'
+      JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head'
+      JOIN material_state r ON r.id='mr:'||e.item_id||'@'||e.revision AND r.kind='material_revision'
+      WHERE h.current AND ${historical?'TRUE':"CAST((r.metadata_json#>>'{sequence}') AS INTEGER)>=CAST(COALESCE((h.metadata_json#>>'{min_visible_sequence}'),'1') AS INTEGER)"} AND (
+        EXISTS(SELECT 1 FROM material_state b WHERE b.kind='material_block' AND b.item_id=e.item_id AND b.revision=e.revision AND (b.metadata_json->>'block_id')=(e.metadata_json->>'block_id') AND (b.metadata_json->>'anchor_id')=e.content_text)
+        OR EXISTS(SELECT 1 FROM material_state b WHERE b.kind='material_block_version' AND b.item_id=e.item_id AND b.revision=e.revision AND (b.metadata_json->>'block_id')=(e.metadata_json->>'block_id') AND (b.metadata_json->>'anchor_id')=e.content_text))`,[encoded]) as {id:string;material_id:string;revision:string;block_id:string}[]:[];
+    const fileChunks=files?await db.all(`SELECT c.id,c.item_id AS capture_id FROM jsonb_array_elements_text($1::jsonb) wanted JOIN item_chunks c ON c.id=wanted.value
+      JOIN item_outputs a ON a.id=(c.metadata_json#>>'{artifact_id}') AND a.kind='file_artifact'
+      JOIN file_control_state v ON v.id='fv:'||c.item_id AND v.kind='file_version' WHERE a.current`,[encoded]) as {id:string;capture_id:string}[]:[];
+    return {anchors,fileChunks};
+  }
+  async contextDerivedRows(ids:readonly string[]){
+    const rows=await this.db.all<{id:string;json:unknown;card:boolean}>(`SELECT id,json,true AS card FROM memories WHERE id=ANY($1)
+      UNION ALL SELECT id,NULL,false FROM item_outputs WHERE id=ANY($1) AND kind IN ('ctx_artifact','file_artifact')`,[ids]);
+    return {derived:new Set(rows.map(row=>row.id)),cards:rows.filter(row=>row.card)};
+  }
   async existingCaptureIds(ids:readonly string[]){
     return (await this.db.all<{id:string}>('SELECT id FROM items WHERE id=ANY($1) AND fingerprint IS NOT NULL AND deleted_at IS NULL',[ids])).map(r=>r.id);
   }
@@ -719,10 +742,16 @@ export class EvidenceStore {
   }
   async heartbeat(beat:Heartbeat){
     return this.db.transaction(async tx=>{
-      await tx.run(`INSERT INTO devices(id,name,platform,json) VALUES($1,$2,$3,$4)
-        ON CONFLICT(id) DO UPDATE SET name=excluded.name,platform=excluded.platform,json=excluded.json,updated_at=now()`,
-        [beat.deviceId,beat.deviceName,beat.platform,{...beat,lastSeenAt:new Date().toISOString()}]);
-      await bumpProjectionRevision(this.db,'connections');
+      const values=[beat.deviceId,beat.deviceName,beat.platform,{...beat,lastSeenAt:new Date().toISOString()}];
+      // Compare against the row we actually update, including any new heartbeat fields.
+      const contact=await tx.run(`UPDATE devices SET json=$4::jsonb,updated_at=now()
+        WHERE id=$1 AND name=$2 AND platform=$3 AND (json-'lastSeenAt')=($4::jsonb-'lastSeenAt')`,values);
+      if(contact.changes)await bumpDeviceContactRevision(this.db);
+      else{
+        await tx.run(`INSERT INTO devices(id,name,platform,json) VALUES($1,$2,$3,$4)
+          ON CONFLICT(id) DO UPDATE SET name=excluded.name,platform=excluded.platform,json=excluded.json,updated_at=now()`,values);
+        await bumpProjectionRevision(this.db,CONNECTIONS_REVISION);
+      }
       return {ok:true};
     });
   }
@@ -759,7 +788,7 @@ export class EvidenceStore {
   // with any other workspace read. Only committed views get a revision.
   async publishedWorkspaceRevision(){
     if(this.db.inTransaction)return;
-    return this.db.transaction(async()=>[await this.deletionRevision(),await projectionFence(this.db)],
+    return this.db.transaction(async()=>[await this.deletionRevision(),await workspaceProjectionFence(this.db)],
       {isolation:'repeatable read'});
   }
   async contextRevision(){
@@ -770,16 +799,28 @@ export class EvidenceStore {
     const rows=await this.db.all<{id:string}>("SELECT id FROM changes WHERE seq>$1 AND operation='delete'",[revision]);
     return rows.map(row=>row.id);
   }
-  async currentMemoryPins(pins:ReadonlyMap<string,{version?:number;fingerprint:string}>){
-    if(!pins.size)return true;
+  async matchingMemoryPinIds(pins:ReadonlyMap<string,MemoryPin>,mode:'any'|'published'){
+    const matching=new Set<string>();
+    if(!pins.size)return matching;
     const rows=await this.db.all<{id:string;fingerprint:string;version:number}>(
-      "SELECT id,fingerprint,(json->>'version')::integer AS version FROM memories WHERE id=ANY($1)",[[...pins.keys()]]);
-    return rows.length===pins.size&&rows.every(row=>{
+      `SELECT id,fingerprint,(json->>'version')::integer AS version FROM memories WHERE id=ANY($1)
+       ${mode==='published'?"AND status='published' AND superseded_by IS NULL":''}`,[[...pins.keys()]]);
+    for(const row of rows){
       const pin=pins.get(row.id);
-      return pin?.fingerprint===row.fingerprint&&(pin.version===undefined||row.version===pin.version);
-    });
+      if(pin&&pin.fingerprint===row.fingerprint&&(pin.version===undefined||row.version===pin.version))matching.add(row.id);
+    }
+    return matching;
   }
-  async deletionRevision(){return (await this.db.get<{n:number}>("SELECT coalesce(max(seq),0) n FROM changes WHERE operation IN ('delete','supersede')"))!.n;}
+  async currentMemoryPins(pins:ReadonlyMap<string,MemoryPin>){
+    return (await this.matchingMemoryPinIds(pins,'any')).size===pins.size;
+  }
+  async deletionRevision(){
+    // Seek the head of each (operation, seq DESC) range, even with a long upsert history.
+    return (await this.db.get<{n:number}>(`SELECT coalesce(greatest(
+      (SELECT max(seq) FROM changes WHERE operation='delete'),
+      (SELECT max(seq) FROM changes WHERE operation='supersede')
+    ),0) AS n`))!.n;
+  }
   private async changed(tx:PgTransaction,id:string,keys:string[]){
     await dirtyObservationGroups(tx,keys);
     const artifacts=await removeArtifacts(tx,[],[id]);

@@ -45,6 +45,7 @@ export type MemoryReadExposure={
 };
 export type MemoryCategoryFilter='standing'|'people'|'matters'|'preference'|'proposed';
 export type MemoryReadQuery=MemoryPageOptions & Range & {category?:MemoryCategoryFilter};
+export type ContextMemoryRevision={results:string;authority:string;startedAt:number;expiresAt:number};
 /** Host-only metadata receipt; it grants neither body disclosure nor extraction. */
 export type MemoryCatalogMetadataReceipt={complete:boolean;members:{id:string;materialId?:string;sourceId?:string;attribution?:string}[];sourceContextDependencies:SourceContextDeclaration[];liveSourceContextDependencies?:SourceContextDeclaration[]};
 

@@ -25,7 +25,7 @@ export type MemoryOwnerDeletionResult={deleted:number};
 export interface MemoryOwnerPublication {
   withOwnerWork<T>(work:()=>Promise<T>):Promise<T>;
   publish(id:string,version?:number):Promise<Memory>;
-  correct(id:string,input:unknown):Promise<Memory>;
+  correct(id:string,input:unknown,assertCurrent?:()=>Promise<void>):Promise<Memory>;
   delete(id:string):Promise<MemoryOwnerDeletionResult>;
 }
 
@@ -33,7 +33,7 @@ export function createLocalMemoryOwnerPublication(memories:Pick<MemoryStore,'pub
   return Object.freeze({
     withOwnerWork:async<T>(work:()=>Promise<T>)=>await work(),
     publish:async(id:string,version?:number)=>await memories.publish(id,version),
-    correct:async(id:string,input:unknown)=>await memories.correct(id,input),
+    correct:async(id:string,input:unknown,assertCurrent?:()=>Promise<void>)=>await memories.correct(id,input,assertCurrent?{assertCurrent}:undefined),
     delete:async(id:string)=>await memories.delete(id),
   });
 }

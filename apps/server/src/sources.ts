@@ -68,8 +68,23 @@ export class SourceStore {
   async listSources(){
     return (await this.store.db.all<{config_json:SourceConnection}>(`SELECT config_json FROM sources WHERE ${SOURCE_REGISTERED_SQL} ORDER BY id`)).map(r=>this.present(r.config_json));
   }
+  async sourceNames(ids:readonly string[]){
+    if(!ids.length)return new Map<string,string>();
+    const rows=await this.store.db.all<{id:string;name:string}>(`SELECT id,config_json->>'name' AS name
+      FROM sources WHERE id=ANY($1::text[]) AND ${SOURCE_REGISTERED_SQL}`,[[...new Set(ids)]]);
+    return new Map(rows.map(row=>[row.id,row.name]));
+  }
   async findSource(id:string){
     try{return await this.getSource(id);}catch(error){if(!isAbsentSource(error))throw error;}
+  }
+  async tombstonedItems(items:readonly {sourceId:string;externalId:string}[]){
+    const rows=items.length?await this.store.db.all<{source_id:string;external_id:string}>(`
+      SELECT h.item_id AS source_id,h.revision AS external_id
+      FROM unnest($1::text[],$2::text[]) w(source_id,external_id)
+      JOIN connector_sync_state h ON h.kind='source_head' AND h.item_id=w.source_id AND h.revision=w.external_id
+      WHERE NOT h.current`,[items.map(item=>item.sourceId),items.map(item=>item.externalId)]):[];
+    const deleted=new Set(rows.map(row=>sourceHeadId(row.source_id,row.external_id)));
+    return (sourceId:string,externalId:string)=>deleted.has(sourceHeadId(sourceId,externalId));
   }
   /** Check only the explicitly selected connections. Callers with a concrete
    * reference-layer item check that item under its own source grant. */

@@ -1,5 +1,6 @@
 package dev.mote.collector
 
+import dev.mote.collector.LibraryReadState.Central
 import dev.mote.collector.plugins.LibrarySourceFilter
 import org.json.JSONObject
 import java.time.Instant
@@ -39,7 +40,8 @@ internal class LibrarySearchView(private val activity: MoteActivity, private val
     private val remoteCaptures = mutableListOf<Capture>()
     private val remoteOriginals = mutableListOf<Original>()
     private var localFailed = false
-    private var remoteNotice: String? = null
+    private var remoteFailure: LibraryReadState.Failure? = null
+    val offline get() = remoteFailure?.state == Central.OFFLINE
 
     private var replaceLocal = false
     private var replaceRemote = false
@@ -52,15 +54,15 @@ internal class LibrarySearchView(private val activity: MoteActivity, private val
     }
 
     private fun stopRemote(withdrawn: Boolean, error: Throwable? = null) {
-        if (withdrawn) clearRemoteRows()
+        remoteFailure = when {
+            withdrawn -> LibraryReadState.Failure(Central.DENIED, MoteI18n.text("已失效"))
+            error is java.io.IOException -> LibraryReadState.centralFailure(error, signedOut = false)
+            else -> LibraryReadState.Failure(Central.FAILED, MoteI18n.text("读取失败"))
+        }
+        if (withdrawn || offline) clearRemoteRows()
         remoteCursor.value = null
         remoteCursor.more = false
         materialCursors.clear()
-        remoteNotice = when {
-            withdrawn -> MoteI18n.text("已失效")
-            error is java.io.IOException -> MoteI18n.text("已离线")
-            else -> MoteI18n.text("读取失败")
-        }
     }
 
     fun discardStaleAccess(selection: CentralAccess.Selection?): Boolean {
@@ -88,15 +90,15 @@ internal class LibrarySearchView(private val activity: MoteActivity, private val
         if (!replaceLocal) { localCaptures.clear(); localOriginals.clear() }
         if (!replaceRemote) clearRemoteRows()
         localFailed = false
-        remoteNotice = if (readRemote && selection.client == null && location == "central") MoteI18n.text("已离线") else null
+        remoteFailure = if (readRemote && selection.client == null && location == "central") LibraryReadState.signedOut() else null
         localPending = false; remotePending = false
         loadLocal(); loadRemote(); changed()
     }
-    fun clear() { generation++; criteria = null; localCaptures.clear(); localOriginals.clear(); clearRemoteRows(); localFailed = false; remoteNotice = null }
+    fun clear() { generation++; criteria = null; localCaptures.clear(); localOriginals.clear(); clearRemoteRows(); localFailed = false; remoteFailure = null }
     val loading get() = criteria != null && (localTask.busy || remoteTask.busy)
     val hasMore get() = criteria != null && (captureCursor.more || sourceMore || remoteCursor.more || materialCursors.values.any { it.more })
     fun more() { loadLocal(); loadRemote() }
-    fun notice(): String? = remoteNotice ?: if (localFailed) MoteI18n.text("读取失败") else null
+    fun notice(): String? = remoteFailure?.message ?: if (localFailed) MoteI18n.text("读取失败") else null
     companion object {
         fun project(captures: List<Capture>, originals: List<Original>): LibraryCaptureProjection.Results<Original> {
             // Reconcile all pages, including an original and a material that

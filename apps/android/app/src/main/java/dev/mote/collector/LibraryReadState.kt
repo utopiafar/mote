@@ -69,6 +69,8 @@ internal class LibraryReadState {
         return ""
     }
 
+    fun offline() = remote.values.any { it.state == Central.OFFLINE }
+
     fun centralUnreadable(): Boolean = remote.values.any {
         it.state == Central.SIGNED_OUT || it.state == Central.DENIED || it.state == Central.OFFLINE || it.state == Central.FAILED
     }

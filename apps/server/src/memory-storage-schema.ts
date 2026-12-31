@@ -1,9 +1,10 @@
 import type {PgDatabase} from './pg-database.js';
-import {MEMORY_RESULTS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {MEMORY_RESULTS_REVISION,bumpKnownMemoryRows,bumpProjectionRevision} from './projection-revisions.js';
 import {recordMemoryLifecycleEvent,recordMemoryLifecycleEvents} from './memory-lifecycle-events.js';
 import {publishOperations} from './operation-journal.js';
 
 type MemoryEvidenceLike={
+ deviceId?:string;
  timeBasis?:string|null;
  occurredAt?:string|null;
  recordedAt?:string|null;
@@ -130,10 +131,15 @@ export async function insertRestoredMemories(db:PgDatabase,memories:readonly (Me
 
 async function writeMemory(db:PgDatabase,id:string,input:string|MemoryTemporalLike,created:string|undefined,
  mode:'insert'|'replace'|'ignore'|'update',expectedFingerprint?:string){
- const memory:MemoryTemporalLike=typeof input==='string'?JSON.parse(input):input;
+ // Compare and write the same evidence even while waiting for the row lock.
+ const memory:MemoryTemporalLike=typeof input==='string'?JSON.parse(input):mode==='update'?structuredClone(input):input;
  return db.transaction(async tx=>{
-   const prior=mode==='update'?await tx.get<{created_at:Date;fingerprint:string}>(
-     'SELECT created_at,fingerprint FROM memories WHERE id=$1 FOR UPDATE',[id]):undefined;
+   const prior=mode==='update'?await tx.get<{created_at:Date;fingerprint:string;search_text:string;same_devices:boolean|null}>(
+     `SELECT created_at,fingerprint,search_text,
+        CASE WHEN jsonb_typeof(json->'evidence')='array' THEN
+          ARRAY(SELECT e.value->>'deviceId' FROM jsonb_array_elements(json->'evidence') e)=$2::text[]
+        END AS same_devices
+      FROM memories WHERE id=$1 FOR UPDATE`,[id,memory.evidence?.map(e=>e.deviceId??null)]):undefined;
    if(mode==='update'&&(!prior||expectedFingerprint!==undefined&&prior.fingerprint!==expectedFingerprint))
      return {changes:0,tier:memory.tier??null};
    const createdAt=prior?.created_at.toISOString()??created!;
@@ -148,7 +154,8 @@ async function writeMemory(db:PgDatabase,id:string,input:string|MemoryTemporalLi
    if(changes){
      await recordMemoryLifecycleEvent(db,id,tier);
      await recordMemoryOperationChange(db,id);
-     await bumpProjectionRevision(db,MEMORY_RESULTS_REVISION);
+     if(mode==='replace'||prior&&(!prior.same_devices||prior.search_text!==row.search_text))await bumpProjectionRevision(db,MEMORY_RESULTS_REVISION);
+     else await bumpKnownMemoryRows(db,[id]);
    }
    return {changes,tier};
  });

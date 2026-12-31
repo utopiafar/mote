@@ -302,17 +302,40 @@ class NativeAskHostTest {
         await("The authorized main composer is ready") { tagged<View>(activity, "ask-input") != null && !activity.isWorking }
         dropAdmissions = true
         send(activity, "Generated offline message")
-        await("The failed transport leaves a queued chat message") { admissions.isNotEmpty() && tagged<View>(activity, "chat-pending") != null }
-        val stored = NativeAskPlugin.owner(app).controller(File(app.noBackupFilesDir, "central-native/" + SourceRules.hash(origin)))
-            .readDraft().getJSONObject("pending")
-        assertEquals(admissions.first().toString(), stored.toString())
+        await("The lost response leaves the request unconfirmed") {
+            admissions.isNotEmpty() && !activity.isWorking && tagged<View>(activity, "chat-pending")?.isShown == true
+        }
+        val journal = NativeAskPlugin.owner(app).controller(File(app.noBackupFilesDir, "central-native/" + SourceRules.hash(origin)))
+        val stored = journal.readDraft().getJSONObject("pending")
+        assertEquals(conversation, stored.getString("conversationId"))
+        assertEquals(admissions.single().toString(), stored.toString())
+        val posted = requests.indexOf("POST" to "/api/conversations/messages")
+        assertTrue(posted >= 0)
         dropAdmissions = false
+
+        await("Automatic recovery reads the original conversation after the POST") {
+            ("GET" to "/api/conversations/$conversation") in requests.drop(posted + 1) && !activity.isWorking
+        }
+        assertEquals("No automatic resend", 1, admissions.size)
+        assertTrue("Recovery is read-only", requests.drop(posted + 1).all { it.first == "GET" })
+        assertTrue(turns.isEmpty())
+        assertEquals(stored.toString(), journal.readDraft().getJSONObject("pending").toString())
+        assertTrue(tagged<View>(activity, "chat-pending")?.isShown == true)
+        val retry = views(activity.window.decorView).filterIsInstance<android.widget.Button>().single {
+            it.isShown && it.text.toString() == MoteI18n.text("重试同一请求")
+        }
+        assertTrue(retry.isEnabled && retry.performClick())
         await("The same request lands in the main thread") {
             turns.size == 1 && tagged<View>(activity, "chat-pending") == null && !activity.isWorking
         }
-        assertTrue(admissions.size >= 2)
+        assertEquals(2, admissions.size)
         assertTrue(admissions.all { it.toString() == stored.toString() })
-        assertEquals("Generated offline message", turns.single().getString("question"))
+        val accepted = turns.single()
+        assertEquals(stored.getString("clientRequestId"), accepted.getString("clientRequestId"))
+        assertEquals("completed", accepted.getString("status"))
+        assertEquals("Generated offline message", accepted.getString("question"))
+        assertTrue(tagged<View>(activity, "ask-turn:${accepted.getString("id")}")?.isShown == true)
+        assertFalse(journal.readDraft().has("pending"))
     }
 
     @Test fun numberedCitationOpensTheExactOriginalAndItsExcerpt() {

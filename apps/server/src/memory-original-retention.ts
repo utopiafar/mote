@@ -101,19 +101,35 @@ export async function prepareMemoryOriginalRelease(store:EvidenceStore,id:string
 
 export async function memoryOriginalWasReleased(store:EvidenceStore,id:string,memory:Pick<Memory,'id'|'fingerprint'>){return (await releasedMemoryOriginal(store,id))?.memoryFingerprints[memory.id]===memory.fingerprint;}
 
+const originalEdges=`edges AS (
+  SELECT id,item_id AS parent FROM item_chunks UNION ALL
+  SELECT owner_id,target_id FROM evidence_links WHERE owner_type='material_anchor' AND target_type='item' AND role='evidence'
+ )`;
 /** Older normal deletions have no release receipt. Check original, chunk and
  * anchor dependencies without ever reading the hidden body for presentation. */
 export async function hiddenMemoryOriginal(store:Pick<EvidenceStore,'db'>,id:string){
- return !!await store.db.get(`WITH RECURSIVE edges AS (
-  SELECT id,item_id AS parent FROM item_chunks UNION ALL
-  SELECT owner_id,target_id FROM evidence_links WHERE owner_type='material_anchor' AND target_type='item' AND role='evidence'
- ), origins(id) AS (SELECT $1::text UNION SELECT e.parent FROM origins o JOIN edges e ON e.id=o.id)
+ return !!await store.db.get(`WITH RECURSIVE ${originalEdges},
+ origins(id) AS (SELECT $1::text UNION SELECT e.parent FROM origins o JOIN edges e ON e.id=o.id)
  SELECT 1 FROM origins o JOIN items i ON i.id=o.id WHERE i.deleted_at IS NOT NULL LIMIT 1`,[id]);
 }
-// A repeatable-read export can reuse original metadata. The release grant
-// itself remains specific to each Memory identity and fingerprint.
+type OriginalAvailability={hidden:boolean;release?:ReleasedMemoryOriginal};
+/** Keep each reference separate when multiple chunks or anchors share a parent. */
+export async function memoryOriginalAvailabilityBatch(store:Pick<EvidenceStore,'db'>,ids:readonly string[]){
+ const snapshot=new Map<string,OriginalAvailability>();
+ if(!ids.length)return snapshot;
+ const rows=await store.db.all<{id:string;hidden:boolean;receipt:ReleasedMemoryOriginal|null}>(`
+   WITH RECURSIVE wanted(id) AS (SELECT unnest($1::text[])), ${originalEdges},
+   origins(root,id) AS (SELECT id,id FROM wanted UNION SELECT o.root,e.parent FROM origins o JOIN edges e ON e.id=o.id),
+   hidden AS (SELECT DISTINCT o.root FROM origins o JOIN items i ON i.id=o.id WHERE i.deleted_at IS NOT NULL)
+   SELECT w.id,h.root IS NOT NULL AS hidden,r.json->'releasedOriginal' AS receipt
+   FROM wanted w LEFT JOIN hidden h ON h.root=w.id
+   LEFT JOIN memory_provider_evidence_revocations r ON r.id=w.id`,[[...new Set(ids)]]);
+ for(const row of rows)snapshot.set(row.id,{hidden:row.hidden,release:row.receipt??undefined});
+ return snapshot;
+}
+// Shared metadata never grants access across Memory identities or fingerprints.
 export async function memoryWithOriginalAvailability(store:EvidenceStore,memory:Memory,
- snapshot?:Map<string,{hidden:boolean;release?:ReleasedMemoryOriginal}>):Promise<Memory>{
+ snapshot?:Map<string,OriginalAvailability>):Promise<Memory>{
  const evidence=[];
  for(const reference of memory.evidence){
    const {originalAvailable:_,...proof}=reference;

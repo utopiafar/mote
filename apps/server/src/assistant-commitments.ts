@@ -1,9 +1,14 @@
 import {unresolvedOwnerSpeech} from './memory-attribution-proof.js';
-import {asyncEvery,asyncSome,asyncMap} from './async-collections.js';
-import {createHmac,randomBytes,timingSafeEqual} from 'node:crypto';
+import {asyncEvery} from './async-collections.js';
+import {createHmac,timingSafeEqual} from 'node:crypto';
 import {z} from 'zod';
 import {evidenceDependenciesSchema,ownerQuestionEvidenceSchema,parseEvidenceId,queryScopeSchema,sourceContextDeclarationSchema,type QueryScope,type Commitment} from '@mote/shared';
 import {AssistantMatters} from './assistant-matters.js';
+import {
+ appendCommitmentEvent,commitmentCandidates,commitmentCorrections,commitmentEvent,commitmentHead,
+ commitmentMemories,commitmentProofBlock,commitmentSelectionParents,commitmentTimelines,
+ type CommitmentHead as Row,type CommitmentEventRow as EventRow,type CommitmentTimelines,
+} from './assistant-commitment-storage.js';
 import {withinEvidenceScope,type EvidenceReader} from './evidence-reader.js';
 import {parseStoredJson} from './private-storage.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
@@ -13,11 +18,8 @@ import {taskEvidenceIds,validateTaskDependencies} from './task-evidence.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks,listEvidenceLinkTargets} from './evidence-links.js';
 import type {AssertTaskCurrent} from './task-records.js';
 import {lockEvidence} from './pg-evidence.js';
-import {allocateSequence,type PgTransaction} from './pg-database.js';
+import type {PgTransaction} from './pg-database.js';
 import {ASSISTANT_REVISION,bumpProjectionRevision,readProjectionRevision} from './projection-revisions.js';
-const utc=(column:string)=>`to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
-const headColumns=`seq,id,cursor_key,revision,${utc('created_at')} AS created_at,${utc('updated_at')} AS updated_at`;
-const eventColumns=`seq,event_id,commitment_id,target_event_id,request_hash,stale,private_json::text,${utc('created_at')} AS created_at`;
 import {TodoStore} from './todos.js';
 
 const uuid=z.string().uuid();
@@ -54,8 +56,6 @@ export function establishesOwnerCommitment(event:Pick<CommitmentProposal,'direct
  return direction==='mine'&&(!prior||prior.direction!==direction||event.changes.status==='confirmed');
 }
 type Body=((CommitmentProposal&{origin:'proposal'})|(CommitmentCorrection&{origin:'owner'}))&{historicalEvidenceIds?:string[]};
-type Row={seq:number;id:string;cursor_key:string;revision:number;created_at:string;updated_at:string};
-type EventRow={seq:number;event_id:string;commitment_id:string;target_event_id:string|null;request_hash:string;stale:boolean;private_json:string|null;created_at:string};
 
 /** Evidence-backed timeline, with no semantic extraction or effects. The caller
  * supplies the model's constrained interpretation, stable IDs and a fresh
@@ -87,10 +87,10 @@ export class AssistantCommitments {
   return value;
  }
  private async row(id:string):Promise<Row>{
-  const row=await this.store.db.get(`SELECT ${headColumns} FROM assistant_commitments WHERE id=$1`,[uuid.parse(id)]) as Row|undefined;
+  const row=await commitmentHead(this.store.db,uuid.parse(id));
   if(!row)throw new StoreError('Commitment not found',404);return row;
  }
- private async event(id:string):Promise<EventRow|undefined>{return await this.store.db.get(`SELECT ${eventColumns} FROM assistant_commitment_events WHERE event_id=$1`,[id]) as EventRow|undefined;}
+ private event(id:string){return commitmentEvent(this.store.db,id);}
  private async ids(id:string){return await listEvidenceLinkTargets(this.store.db,EVIDENCE_LINK_OWNER.assistantCommitmentEvent,id,EVIDENCE_LINK_TARGET.item,EVIDENCE_LINK_ROLE.evidence);}
  private body(row:EventRow):Body{
   if(!row.private_json)throw new StoreError('Commitment event is unavailable',409);
@@ -100,17 +100,13 @@ export class AssistantCommitments {
   if(value.origin==='proposal'){const {origin,...input}=value;return {...commitmentProposalSchema.parse(input),origin,...history};}
   throw new StoreError('Commitment event is unavailable',409);
  }
- private publicBody(row:EventRow){const {historicalEvidenceIds:_,...body}=this.body(row);return body;}
  private async selectionAllows(id:string,selected:Set<string>,seen=new Set<string>()):Promise<boolean>{
   if(selected.has(id))return true;
   if(seen.has(id))return false;seen.add(id);
-  const db=this.store.db,parents:string[]=[];
-   parents.push(...(await db.all("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='material_anchor' AND owner_id=$1 AND target_type='item' AND role='evidence'",[id])).map(row=>String(row.evidence_id)));
-  const chunk=await db.get('SELECT item_id AS capture_id FROM item_chunks WHERE id=$1',[id]);if(chunk)parents.push(String(chunk.capture_id));
-  parents.push(...(await db.all("SELECT owner_id AS parent_id FROM evidence_links WHERE owner_type='file' AND target_type='item' AND target_id=$1 AND role='file_evidence'",[id])).map(row=>String(row.parent_id)));
+  const parents=await commitmentSelectionParents(this.store.db,id);
   return parents.length>0&&await asyncEvery(parents,async parent=>await this.selectionAllows(parent,selected,new Set(seen)));
  }
- private async valid(ids:readonly string[],scope:QueryScope,historicalIds:readonly string[]=[]):Promise<boolean>{
+ private async valid(ids:readonly string[],scope:QueryScope,historicalIds:readonly string[]=[],expireAt?:(at:number)=>void):Promise<boolean>{
   if(scope.kind==='selection'&&scope.sourceIds?.length===0||scope.evidenceIds?.length===0)return false;
   const historical=new Set(historicalIds);
   if(!ids.length||historicalIds.some(id=>!ids.includes(id))||!await this.reader.contextDependenciesAllowed(ids.filter(id=>!historical.has(id)))||
@@ -122,10 +118,18 @@ export class AssistantCommitments {
    if(scope.kind==='selection'&&scope.sourceIds!==undefined&&(!record.provenance?.sourceId||!scope.sourceIds.includes(record.provenance.sourceId)))return false;
    if(selected&&!await this.selectionAllows(record.id,selected))return false;
   }
-  const memoryIds=await this.store.db.all(`SELECT json::text FROM memories WHERE id=ANY($1)`,[ids]);
+  const memoryIds=await commitmentMemories(this.store.db,ids);
   const at=Date.parse(this.now());
   for(const row of memoryIds){const memory=JSON.parse(String(row.json));
-   if(memory.status!=='published'||memory.supersededBy||memory.validFrom&&Date.parse(memory.validFrom)>at||memory.validUntil&&Date.parse(memory.validUntil)<=at)return false;
+   if(memory.status!=='published'||memory.supersededBy)return false;
+   // A timeline can depend on a Memory outside the workbench's own list.
+   // Report its next transition even when the event is not visible yet.
+   if(memory.validFrom&&Date.parse(memory.validFrom)>at){expireAt?.(Date.parse(memory.validFrom));return false;}
+   if(memory.validUntil){
+    const end=Date.parse(memory.validUntil);
+    if(end<=at)return false;
+    expireAt?.(end);
+   }
   }
   return true;
  }
@@ -159,11 +163,11 @@ export class AssistantCommitments {
    return true;
   }catch{return false;}
  }
- private async visible(row:EventRow,scope:QueryScope){
-  if(row.stale||!row.private_json)return false;
-  const body=this.body(row),ids=await this.ids(row.event_id),pins=body.sourceContextDependencies??[];
-  return await this.valid(ids,scope,body.historicalEvidenceIds)&&await this.referencesCurrent(body.changes,ids,scope,body.historicalEvidenceIds)&&
-   await sourceContextDependenciesCurrent(this.reader.sources.contexts,pins)&&await this.contextInScope(pins,ids,scope);
+ private async visibleBody(row:EventRow,scope:QueryScope,links?:readonly string[],expireAt?:(at:number)=>void):Promise<Body|undefined>{
+  if(row.stale||!row.private_json)return;
+  const body=this.body(row),ids=links??await this.ids(row.event_id),pins=body.sourceContextDependencies??[];
+  if(await this.valid(ids,scope,body.historicalEvidenceIds,expireAt)&&await this.referencesCurrent(body.changes,ids,scope,body.historicalEvidenceIds)&&
+   await sourceContextDependenciesCurrent(this.reader.sources.contexts,pins)&&await this.contextInScope(pins,ids,scope))return body;
  }
  private async contextInScope(pins:NonNullable<Body['sourceContextDependencies']>,ids:readonly string[],scope:QueryScope){
   const constrained=scope.deviceId!==undefined||scope.after!==undefined||scope.before!==undefined||scope.evidenceIds!==undefined;
@@ -175,7 +179,7 @@ export class AssistantCommitments {
   const originals=new Map((await this.reader.memories.readCurrentEvidence(input.evidence.map(item=>item.id))).map(item=>[item.id,item]));
   for(const item of input.evidence){
    const record=originals.get(item.id);
-   const material=await this.store.db.get("SELECT metadata_json->>'block_id' AS block_id FROM material_state WHERE id='me:'||$1 AND kind='material_evidence'",[item.id]);
+   const material=await commitmentProofBlock(this.store.db,item.id);
    if(!record||record.provenance?.layer==='reference'||record.provenance?.document?.contentRole==='summary'||
     material&&['source-metadata','record-metadata'].includes(String(material.block_id))||
     record.ocrText.slice(item.offset,item.offset+item.quote.length)!==item.quote)
@@ -185,7 +189,7 @@ export class AssistantCommitments {
  private async assertCorrectionsRead(id:string,changed:z.infer<typeof changes>,dependencies:readonly string[],pins:NonNullable<Body['sourceContextDependencies']>){
   const fields=new Set(Object.keys(changed));if(!fields.size)return;
   const provided=new Set(pins.map(pin=>canonicalRecipeJson(pin)));
-  const rows=await this.store.db.all(`SELECT ${eventColumns} FROM assistant_commitment_events WHERE commitment_id=$1 AND target_event_id IS NOT NULL AND NOT stale AND private_json IS NOT NULL`,[id]) as EventRow[];
+  const rows=await commitmentCorrections(this.store.db,id);
   for(const row of rows){
    const body=this.body(row);
    if(body.origin==='owner'&&Object.keys(body.changes).some(field=>fields.has(field))){
@@ -196,24 +200,23 @@ export class AssistantCommitments {
    }
   }
  }
- private async view(row:Row,scope:QueryScope):Promise<Commitment>{
-  const rows=await this.store.db.all(`SELECT ${eventColumns} FROM assistant_commitment_events WHERE commitment_id=$1 AND NOT stale AND private_json IS NOT NULL ORDER BY seq`,[row.id]) as EventRow[];
-  // An inaccessible correction can change the meaning of an earlier item. Do
-  // not disclose a partial, misleading projection or the hidden item count.
-  if(!rows.length||await asyncSome(rows,async item=>!await this.visible(item,scope)))throw new StoreError('Commitment not found',404);
-  // The public dependency contract contains UUIDs; non-UUID artifact nodes
-  // remain in the internal retirement index together with their UUID roots.
-  const timeline=await asyncMap(rows,async item=>({...this.publicBody(item),evidenceDependencies:{version:1 as const,complete:true,ids:(await this.ids(item.event_id)).filter(id=>Boolean(parseEvidenceId(id)))},createdAt:item.created_at}));
+ private async view(row:Row,scope:QueryScope,batch?:CommitmentTimelines,expireAt?:(at:number)=>void):Promise<Commitment>{
+  const events=(batch??await commitmentTimelines(this.store.db,[row.id])).get(row.id)??[];
+  const timeline:Commitment['timeline']=[];
   const current:{title?:string;status:z.infer<typeof status>;deadline:z.infer<typeof changes>['deadline'];matterId:string|null;personMemoryId:string|null;todoId:string|null}=
    {status:'pending_confirmation',deadline:null,matterId:null,personMemoryId:null,todoId:null};
-  // Corrections are timeline assertions too. Apply every event at its own
-  // sequence position so a newer owner correction is not overwritten by an
-  // earlier proposal that happened to be published after its target.
-  // Direction is body-only metadata. Read it from each saved proposal event
-  // rather than the shared timeline projection, which is the browser contract.
   let direction:'theirs'|'mine'='mine';
-  for(const item of timeline)Object.assign(current,item.changes);
-  for(const row of rows){const body=this.body(row);if(body.origin==='proposal'&&body.direction)direction=body.direction;}
+  for(const {event,ids} of events){
+   // An inaccessible correction can change the meaning of the entire timeline.
+   const visible=await this.visibleBody(event,scope,ids,expireAt);
+   if(!visible)throw new StoreError('Commitment not found',404);
+   const {historicalEvidenceIds:_,...body}=visible;
+   // Corrections take effect at their own sequence position, even when targeting an earlier proposal.
+   Object.assign(current,body.changes);
+   if(body.origin==='proposal'&&body.direction)direction=body.direction;
+   // Only UUIDs from the checked links belong in public dependencies.
+   timeline.push({...body,evidenceDependencies:{version:1,complete:true,ids:ids.filter(id=>Boolean(parseEvidenceId(id)))},createdAt:event.created_at});
+  }
   if(!current.title)throw new StoreError('Commitment not found',404);
   const dueState=!current.deadline?'none':!current.deadline.at?'unknown':current.status==='completed'||current.status==='cancelled'?'closed':Date.parse(current.deadline.at)<=Date.parse(this.now())?'overdue':'upcoming';
   return {id:row.id,revision:row.revision,title:current.title,status:current.status,deadline:current.deadline,dueState,
@@ -231,8 +234,8 @@ export class AssistantCommitments {
   const hash=sha256(canonicalRecipeJson({origin,...input,evidenceDependencies:publicDependencies,...(extra.length?{internalDependencies:extra}:{}),...(historical.length?{historicalEvidenceIds:historical}:{})}));
   return await this.transaction(async tx=>{
    const prior=await this.event(input.eventId);
-   if(prior){if(prior.commitment_id!==input.commitmentId||prior.request_hash!==hash||!await this.visible(prior,scope))throw new StoreError('Commitment event was reused or retired',409);return await this.view(await this.row(input.commitmentId),scope);}
-   const existing=await this.store.db.get(`SELECT ${headColumns} FROM assistant_commitments WHERE id=$1`,[input.commitmentId]) as Row|undefined;
+   if(prior){if(prior.commitment_id!==input.commitmentId||prior.request_hash!==hash||!await this.visibleBody(prior,scope))throw new StoreError('Commitment event was reused or retired',409);return await this.view(await this.row(input.commitmentId),scope);}
+   const existing=await commitmentHead(this.store.db,input.commitmentId);
    let current:Commitment|undefined;
    if(existing){
     if(!Number.isSafeInteger(expectedRevision)||existing.revision!==expectedRevision)throw new StoreError('Commitment changed; reload before continuing',409);
@@ -243,8 +246,9 @@ export class AssistantCommitments {
    let target:EventRow|undefined;
    if(origin==='owner'){
     target=await this.event((input as CommitmentCorrection).targetEventId);
-    if(!target||target.commitment_id!==input.commitmentId||target.target_event_id||!await this.visible(target,scope))throw new StoreError('Correction target is unavailable',409);
-    const original=this.body(target);
+    if(!target||target.commitment_id!==input.commitmentId||target.target_event_id)throw new StoreError('Correction target is unavailable',409);
+    const original=await this.visibleBody(target,scope);
+    if(!original)throw new StoreError('Correction target is unavailable',409);
     historical.push(...(original.historicalEvidenceIds??[]).filter(id=>!historical.includes(id)));
     if(original.origin!=='proposal'||original.kind==='reminder'&&Object.keys(input.changes).length)throw new StoreError('A reminder cannot change commitment facts',409);
    }
@@ -264,9 +268,8 @@ export class AssistantCommitments {
    if(existing&&(await this.row(input.commitmentId)).revision!==expectedRevision)throw new StoreError('Commitment changed; reload before continuing',409);
    if(existing&&origin==='proposal')await this.assertCorrectionsRead(input.commitmentId,input.changes,await taskEvidenceIds(this.store,dependencies),pins);
    const at=this.now();
-   if(existing)await this.store.db.run('UPDATE assistant_commitments SET revision=revision+1,updated_at=$1 WHERE id=$2',[at,input.commitmentId]);
-   else await this.store.db.run('INSERT INTO assistant_commitments(seq,id,cursor_key,revision,created_at,updated_at) VALUES($5,$1,$2,1,$3,$4)',[input.commitmentId,randomBytes(32).toString('hex'),at,at,await allocateSequence(tx,'assistant_commitments')]);
-   await this.store.db.run('INSERT INTO assistant_commitment_events(seq,event_id,commitment_id,target_event_id,request_hash,private_json,created_at) VALUES($7,$1,$2,$3,$4,$5,$6)',[input.eventId,input.commitmentId,target?.event_id??null,hash,JSON.stringify({...input,origin,...(historical.length?{historicalEvidenceIds:historical}:{})}),at,await allocateSequence(tx,'assistant_commitment_events')]);
+   await appendCommitmentEvent(tx,!!existing,{commitmentId:input.commitmentId,eventId:input.eventId,
+    targetEventId:target?.event_id??null,hash,body:JSON.stringify({...input,origin,...(historical.length?{historicalEvidenceIds:historical}:{})}),at});
    await addEvidenceLinks(this.store.db,EVIDENCE_LINK_OWNER.assistantCommitmentEvent,input.eventId,EVIDENCE_LINK_TARGET.item,ids,EVIDENCE_LINK_ROLE.evidence,{ignore:false,createdAt:at});
    await addEvidenceLinks(this.store.db,EVIDENCE_LINK_OWNER.assistantCommitmentEvent,input.eventId,EVIDENCE_LINK_TARGET.source,[...new Set(pins.map(pin=>pin.sourceId))],EVIDENCE_LINK_ROLE.context,{ignore:false,createdAt:at});
    await bumpProjectionRevision(this.store.db,ASSISTANT_REVISION);
@@ -281,7 +284,7 @@ export class AssistantCommitments {
  async correct(input:CommitmentCorrection,expectedRevision:number,scope:QueryScope,assertCurrent:AssertTaskCurrent){return await this.write(input,'owner',expectedRevision,scope,assertCurrent);}
  async get(id:string,scope:QueryScope){return await this.read(async()=>await this.view(await this.row(id),queryScopeSchema.parse(scope)));}
  private sign(row:Row,value:unknown){return createHmac('sha256',Buffer.from(row.cursor_key,'hex')).update(canonicalRecipeJson(value)).digest('hex');}
- async page(args:{scope:QueryScope;limit?:number;cursor?:string;matterId?:string;personMemoryId?:string}){
+ async page(args:{scope:QueryScope;limit?:number;cursor?:string;matterId?:string;personMemoryId?:string},expireAt?:(at:number)=>void){
   const input=z.object({scope:queryScopeSchema,limit:z.number().int().min(1).max(100).default(30),cursor:z.string().max(1000).optional(),matterId:uuid.optional(),personMemoryId:uuid.optional()}).strict().parse(args);
   return await this.read(async()=>{
    const filter=sha256(canonicalRecipeJson({scope:input.scope,matterId:input.matterId??null,personMemoryId:input.personMemoryId??null}));let before=Number.MAX_SAFE_INTEGER;
@@ -291,15 +294,22 @@ export class AssistantCommitments {
     if(cursor.filter!==filter||!timingSafeEqual(Buffer.from(this.sign(row,value),'hex'),Buffer.from(cursor.signature,'hex')))throw Error();
     before=row.seq;
    }catch{throw new StoreError('Invalid commitment cursor');}
-   const found:Awaited<ReturnType<AssistantCommitments['view']>>[]=[],batch=Math.max(input.limit+1,30);
+   const found:Commitment[]=[],windowSize=input.limit+1;
    for(;;){
-    const rows=await this.store.db.all(`SELECT ${headColumns} FROM assistant_commitments WHERE seq<$1 ORDER BY seq DESC LIMIT $2`,[before,batch]) as Row[];
+    const rows=await commitmentCandidates(this.store.db,before,windowSize,input);
     if(!rows.length)break;
-    for(const row of rows){before=row.seq;let item:Awaited<ReturnType<AssistantCommitments['view']>>;try{item=await this.view(row,input.scope);}catch(error){if(error instanceof StoreError&&error.statusCode===404)continue;throw error;}
+    const timelines=await commitmentTimelines(this.store.db,rows.map(row=>row.id));
+    for(const row of rows){
+     // Advance past hidden candidates too. Only visible matches count toward the lookahead.
+     before=row.seq;
+     let item:Commitment;
+     try{item=await this.view(row,input.scope,timelines,expireAt);}
+     catch(error){if(error instanceof StoreError&&error.statusCode===404)continue;throw error;}
+     // Recheck the projected links after loading and authorizing the full timeline.
      if(input.matterId&&item.matterId!==input.matterId||input.personMemoryId&&item.personMemoryId!==input.personMemoryId)continue;
      found.push(item);if(found.length>input.limit)break;
     }
-    if(found.length>input.limit||rows.length<batch)break;
+    if(found.length>input.limit||rows.length<windowSize)break;
    }
    const items=found.slice(0,input.limit),last=items.at(-1);let nextCursor:string|null=null;
    if(found.length>input.limit&&last){const row=await this.row(last.id),value={id:last.id,filter};nextCursor=Buffer.from(JSON.stringify({...value,signature:this.sign(row,value)})).toString('base64url');}

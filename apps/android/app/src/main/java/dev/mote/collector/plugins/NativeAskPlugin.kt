@@ -1,9 +1,13 @@
 package dev.mote.collector.plugins
 
 import android.content.Context
+import dev.mote.collector.CentralDraftWrites
 import dev.mote.collector.CentralStateFile
+import dev.mote.collector.EventStage
 import dev.mote.collector.LocalDataFormat
 import dev.mote.collector.MoteApplication
+import dev.mote.collector.Settings
+import dev.mote.collector.SupportEvents
 import dev.mote.collector.secretBox
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -26,10 +30,31 @@ internal object NativeAskPlugin {
 
     fun requirement() = NativeRequirement(CAPABILITY, API_VERSION)
 
+    // A scope refusal can arrive in another window without a Settings change.
+    // All mounted home pages retire that visit on the UI thread.
+    private val homePages = java.util.WeakHashMap<(String) -> Unit, Unit>()
+    fun observeHome(listener: (String) -> Unit) { homePages[listener] = Unit }
+    fun removeHome(listener: (String) -> Unit) { homePages.remove(listener) }
+    fun withdrawHome(connection: String) { homePages.keys.toList().forEach { it(connection) } }
+
+    private fun chatDirectory(app: Context) = File(app.noBackupFilesDir, "central-native/local-chat")
+
+    // Settings may change with no mounted home. Serialize retirement with writes
+    // so a new connection's receipts and all unconfirmed text survive.
+    fun retireCaptures(context: Context, connection: String) {
+        val app = context.applicationContext
+        CentralDraftWrites.executor.execute {
+            runCatching {
+                if (chatDirectory(app).isDirectory) localChat(app).forgetCapturesDirect(connection)
+            }.onFailure { SupportEvents.failure(app, EventStage.UI, it) }
+        }
+    }
+
     internal fun localChat(context: Context): NativeAskLocalChat {
         val app = context.applicationContext
         LocalDataFormat.requireCurrent(app)
-        return NativeAskLocalChat(CentralStateFile(File(app.noBackupFilesDir, "central-native/local-chat"), "chat", app.secretBox()))
+        return NativeAskLocalChat(CentralStateFile(chatDirectory(app), "chat", app.secretBox()),
+            connection = { Settings(app).connectionGeneration() })
     }
 
     /** The one application-scoped Ask owner. Its draft journal is keyed by the

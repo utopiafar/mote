@@ -49,7 +49,7 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
     private var askStreamCancelled = java.util.concurrent.atomic.AtomicBoolean(true)
     private val askStreamText = linkedMapOf<String, String>()
     private val askStreamViews = linkedMapOf<String, TextView>()
-    fun close() { stopAskStream(); askFailureDialog?.dismiss(); askFailureDialog = null; originalImage?.dismiss(); originalImage = null; player?.release(); player = null; audioFile?.delete(); audioFile = null; admin.close() }
+    fun close() { body.removeCallbacks(expireReceipts); stopAskStream(); askFailureDialog?.dismiss(); askFailureDialog = null; originalImage?.dismiss(); originalImage = null; player?.release(); player = null; audioFile?.delete(); audioFile = null; admin.close() }
     private val askState get() = ask.state
     private val noteWriter = LatestWriter<JSONObject>(CentralDraftWrites.executor) {
         runCatching { noteStore.edit(it.getString("text"), it.getString("mood"), it.getJSONArray("attachments")) }
@@ -85,6 +85,8 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
     private var chatAdd: View? = null
     private var localMessage: NativeAskLocalChat.Message? = null
     private var captureReceipts = emptyList<ChatCaptureReceipt>()
+    private val expireReceipts = Runnable { pruneChatReceipts() }
+    internal val loadingHome get() = currentPage == "ask" && detailBack == null && question == null
     private var noteText: EditText? = null
     private var noteMood: EditText? = null
     private var noteDraft = JSONObject().put("text", "").put("mood", "").put("attachments", JSONArray())
@@ -138,7 +140,7 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
         when (currentPage) {
             "ask" -> if (detailBack == null && question != null) {
                 val id = askState.optString("conversationId")
-                if (id.isBlank()) recoverMain() else loadConversation(id)
+                if (id.isBlank() || (mainConversationId == null && !ask.hasPending())) recoverMain() else loadConversation(id)
             }
             "memories" -> library.refreshTopics()
             "activity" -> activity.poll()
@@ -179,13 +181,13 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
     fun openWorkMemory(id: String, returnTo: () -> Unit, accept: (JSONObject) -> Boolean, verify: (CentralClient) -> Boolean, reference: () -> WorkMemoryReference?, onOpened: () -> Unit, onFailure: (Throwable) -> Unit) = library.openWorkMemory(id,returnTo,accept,verify,reference,onOpened,onFailure)
     fun restoreWorkMemoryAfterReader(work: String, scroll: Int) = activity.restoreMemoryAfterReader(work,scroll)
     fun retainWorkMemoryForRecreation(work: String) = activity.retainMemoryForRecreation(work)
-    fun clearPrivateState() {
+    fun clearPrivateState(clearDraftImages: Boolean = true) {
         detailBack=null
         assistant.clear()
         workbench.clear()
         WorkMemoryDrafts.clear()
         askFailureDialog?.dismiss(); askFailureDialog = null; askFailureAction = null
-        ask.clearImageReferences()
+        if (clearDraftImages) ask.clearImageReferences()
         askImagesView?.removeAllViews();askImagesView=null;chatAdd=null;voice=null
         askOffline = false; offlineNotice = null; localMessage = null; captureReceipts = emptyList()
         scopeBox=null;scopeChip=null;scopeIcon=null;scopeLabel=null;scopeClear=null
@@ -247,45 +249,59 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
     }
 
     internal val selectedAskConversationId get()=askState.optString("conversationId").takeIf { it.isNotBlank() && lastConversation?.optString("id")==it }
-    private data class AskLoad(val state: JSONObject, val main: String?, val failure: Throwable?, val captures: List<ChatCaptureReceipt>)
     private fun loadAsk() {
         val api = client
         val origin = ui.server
-        val requestedConversation = ui.requestedAskConversation()
-        ui.work(MoteI18n.text("正在读取对话…"), {
-            val state = ask.readDraft()
-            val mainResult = runCatching { api.get("/api/conversations/main").optString("id") }
-            mainResult.exceptionOrNull()?.let { if (it is CentralFailure && it.status in setOf(401, 403)) throw it }
-            AskLoad(state, mainResult.getOrNull(), mainResult.exceptionOrNull(), readCaptureReceipts(origin))
-        }) { load ->
-            ask.restore(load.state)
-            captureReceipts = load.captures
+        val requested = ui.requestedAskConversation()
+        captureReceipts = emptyList()
+        val label = MoteI18n.text("正在读取对话…")
+        // Two UI deliveries. The local rows are visible before starting the
+        // network read and cannot authorize opening evidence or sending a turn.
+        ui.work(label, {
+            localChat.bindOrigin(origin)
+            val draft = ask.readDraft()
+            val receipts = if (requested == null) readCaptureReceipts(origin) else emptyList()
+            draft to receipts
+        }) { (draft, local) ->
+            ask.restore(draft)
             localMessage = null
-            mainConversationId = load.main?.takeIf { runCatching { UUID.fromString(it) }.isSuccess }
-            var scopeRefused = false
-            ui.takeAskEvidence()?.let { evidence -> scopeRefused = !ask.beginEvidence(evidence.id, evidence.label) }
-            // An ordinary Ask opens the server's current main conversation. An
-            // explicit deep link or the locally accepted message still wins.
-            if (requestedConversation == null && askState.optString("conversationId").isBlank() &&
-                !askState.has("pending") && !askState.has("activeRequest")) {
-                mainConversationId?.let(ask::attachConversation)
+            lastConversation = null
+            lastConversationCursor = null
+            mainConversationId = null
+            val evidence = ui.takeAskEvidence()
+            val refused = evidence != null && !ask.beginEvidence(evidence.id, evidence.label)
+            // The intent is consumed even if a pause drops the main lookup's callback.
+            if (evidence != null && !refused) persistAsk()
+            val home = requested == null && evidence == null && plainHome() &&
+                (askState.optString("conversationId").isBlank() || askState.optString("homeConnection") == ui.connectionStamp)
+            captureReceipts = if (home) local else emptyList()
+            if (captureReceipts.isNotEmpty()) {
+                messages = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL }.also(body::addView)
+                renderCaptureReceipts(requireNotNull(messages), readOnly = true)
             }
-            persistAsk()
-            buildAsk()
-            if (scopeRefused) ui.notice(MoteI18n.text("先等待当前回答完成，或停止回答"))
-            val conversationId = askState.optString("conversationId")
-            if (conversationId.isNotBlank()) {
-                val cached = lastConversation?.takeIf { it.optString("id") == conversationId }
-                if (load.failure != null && cached != null) renderConversation(cached)
-                else loadConversation(conversationId)
-            } else renderCaptureReceipts(messages!!)
-            ui.requestedAskConversation()?.let { selectConversation(it,fromIntent=true) }
-            ui.scheduleAskPoll()
-            load.failure?.let { error ->
-                // A page-level settings/main read must never be recorded as a
-                // failure of the owner's already accepted message.
-                if (askBusy()) ui.notice(error.message ?: MoteI18n.text("对话暂不可读取，稍后重试"))
-                else ui.requestFailure(error)
+            ui.work(label, {
+                runCatching { api.get("/api/conversations/main").optString("id") }
+                    .onFailure { if (it is CentralFailure && it.status in setOf(401, 403)) throw it }
+            }) { main ->
+                mainConversationId = main.getOrNull()?.let(MoteLink::uuidId)
+                if (requested == null && askState.optString("conversationId").isBlank() &&
+                    !ask.hasPending() && !askState.has("activeRequest")) {
+                    mainConversationId?.let(ask::attachConversation)
+                }
+                val id = askState.optString("conversationId")
+                if (main.isSuccess) {
+                    bindHomeReceipts(local)
+                    clearOffline()
+                }
+                persistAsk()
+                buildAsk()
+                renderCaptureReceipts(requireNotNull(messages), readOnly = true)
+                renderPendingAdmission()
+                if (refused) ui.notice(MoteI18n.text("先等待当前回答完成，或停止回答"))
+                if (main.isFailure) ui.requestFailure(requireNotNull(main.exceptionOrNull()))
+                else if (id.isNotBlank()) loadConversation(id)
+                ui.requestedAskConversation()?.let { selectConversation(it, fromIntent = true) }
+                ui.scheduleAskPoll()
             }
         }
     }
@@ -422,7 +438,7 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
         watch(model!!) { askState.put("modelOverride", model!!.text.toString()); persistAsk() }
         renderAskImages()
         retryRun = ui.button(MoteI18n.text("重试同一请求"), parent = compose) {
-            if (ask.hasPending()) submitAsk() else submitLocalMessage(allowRejected = true)
+            if (ask.hasPending() && !askOffline) submitAsk(retry = true)
         }
         checkRun = ui.button(MoteI18n.text("检查结果"), parent = compose) { pollAsk() }
         updateAskFailureAction()
@@ -440,8 +456,7 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
         }
     }
 
-    /** The composer banner for an unreachable Central owner; the conversation
-     * already on screen stays readable and the retry reloads it. */
+    /** The offline action only reads Central. Sending needs a separate tap. */
     private fun offlineRow(): LinearLayout = LinearLayout(ui).apply {
         orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL
         minimumHeight = ui.moteDp(48); visibility = if (askOffline) android.view.View.VISIBLE else android.view.View.GONE
@@ -452,7 +467,7 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
         addView(MoteComponents.icon(ui, MoteGlyph.ALERT, NativeColorRole.WARNING, 20),
             LinearLayout.LayoutParams(ui.moteDp(20), ui.moteDp(20)).apply { marginEnd = ui.moteDp(10) })
         addView(TextView(ui).apply {
-            text = MoteI18n.text("没有连上中央"); MoteUi.type(this, NativeFontRole.ROW); MoteUi.textColor(this, NativeColorRole.INK)
+            text = MoteI18n.text("已离线"); MoteUi.type(this, NativeFontRole.ROW); MoteUi.textColor(this, NativeColorRole.INK)
         }, LinearLayout.LayoutParams(0, -2, 1f))
         // The visible pill stays 34dp like every notice action; the inset keeps
         // the whole 48dp Android touch target.
@@ -475,6 +490,16 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
     internal fun showOffline() {
         if (currentPage != "ask") return
         askOffline = true
+        stopAskStream()
+        lastConversation = null
+        lastConversationCursor = null
+        chatTasks = emptyList()
+        chatDetails = emptyMap()
+        captureReceipts = captureReceipts.map { it.copy(preview = null) }
+        messages?.let {
+            it.removeAllViews()
+            renderCaptureReceipts(it, readOnly = true)
+        }
         offlineNotice?.visibility = android.view.View.VISIBLE
         controlsAsk()
         renderPendingAdmission()
@@ -660,8 +685,7 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
         val locked = state.busy
         val hasText = question?.text?.isNotBlank() == true
         val local = askState.optString("conversationId").isBlank() && requested == null && !ask.hasScopedInput()
-        val canSend = state.canSend || (supplement == null && !locked && hasText && (local ||
-            (state.offline && ask.pendingImages().length() == 0 && requested == null && ask.material() == null)))
+        val canSend = state.canSend || (!state.offline && supplement == null && !locked && hasText && local)
         question?.isEnabled = !locked
         preset?.isEnabled = !locked; model?.isEnabled = !locked
         send?.isEnabled = canSend
@@ -669,7 +693,7 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
         voice?.isEnabled = !locked
         chatAdd?.isEnabled = !locked && supplement == null
         askImagesView?.let { host -> fun update(view:android.view.View) { if(view is Button)view.isEnabled=!locked && (view.tag?.toString()?.startsWith("ask-image-remove:")==true || !ui.isWorking);if(view is android.view.ViewGroup)for(i in 0 until view.childCount)update(view.getChildAt(i)) };update(host) }
-        retryRun?.visibility = if (state.retry || (!locked && localMessage?.rejected == true)) View.VISIBLE else View.GONE
+        retryRun?.visibility = if (state.retry && currentConversationRead()) View.VISIBLE else View.GONE
         checkRun?.visibility = if (state.check) android.view.View.VISIBLE else android.view.View.GONE
         offlineNotice?.visibility = if (state.offline) android.view.View.VISIBLE else android.view.View.GONE
         askFailureAction?.visibility=if(askState.optJSONObject("failureDetails")?.optString("requestId")==ask.currentId()) android.view.View.VISIBLE else android.view.View.GONE
@@ -712,10 +736,21 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
         scopeClear?.visibility = if (scoped) android.view.View.VISIBLE else android.view.View.GONE
     }
     private data class AskAdmission(val message:JSONObject?=null,val rejection:String?=null)
-    private fun submitAsk(validatedMaterial: String? = null) {
+    private fun plainHome() = !ask.hasScopedInput() && ask.supplementTask() == null
+    private fun currentConversationRead() = lastConversation?.optString("id") == askState.optString("conversationId")
+
+    private fun submitAsk(validatedMaterial: String? = null, retry: Boolean = false) {
+        if (askOffline || ask.hasPending() != retry) return
+        if (retry && !currentConversationRead()) {
+            pollAsk()
+            return
+        }
+        if (ui.isWorking) {
+            ui.notice(MoteI18n.text(if (retry) "结果尚未确认，检查或重试原请求" else "草稿已保留，确认当前内容后重新发送"))
+            return
+        }
         val target=ui.requestedAskConversation()
         if(!askState.has("pending") && target!=null && target!=askState.optString("conversationId")) { selectConversation(target,fromIntent=true);return }
-        val api = client
         val origin = ui.server
         if (!ask.hasPending() && askState.optString("conversationId").isBlank() && !ask.hasScopedInput()) {
             val draft = question ?: return
@@ -741,12 +776,24 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
                 return
             }
         }
-        persistAsk(); controlsAsk()
+        postAdmission(request)
+    }
+
+    private fun postAdmission(request: JSONObject, saved: NativeAskLocalChat.Message? = null) {
+        val api = client
+        val origin = api.server
+        if (saved == null) persistAsk()
+        controlsAsk()
         val snapshot = JSONObject(askState.toString())
         val requestId = request.getString("clientRequestId")
         val local = requestId == snapshot.optString("localRequestId")
-        if (askOffline) renderPendingAdmission()
-        ui.work(MoteI18n.text("正在提交问题…"), {
+        renderPendingAdmission()
+        ui.work<AskAdmission?>(MoteI18n.text("正在提交问题…"), {
+            // Reserve a previously unsent local message only in the worker
+            // about to submit it. A stale preview loses to the other window.
+            if (saved != null && localChat.first(origin, request.getString("conversationId"), saved) == null) {
+                return@work null
+            }
             ask.persistNow(snapshot)
             // Retrying preserves the client request id even when the first response was lost.
             try {
@@ -766,6 +813,10 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
                 throw IllegalStateException(MoteI18n.text("请求尚未确认，可重试同一请求。")+"\n"+error.message.orEmpty(),error)
             }
         }) { admission ->
+            if (admission == null) {
+                refresh()
+                return@work
+            }
             if (admission.rejection != null) {
                 if (local) localMessage = localMessage?.copy(rejected = true)
                 ask.rejectedAdmission(); controlsAsk(); renderPendingAdmission(); ui.notice(admission.rejection)
@@ -777,33 +828,36 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
         }
     }
 
-    private fun submitLocalMessage(allowRejected: Boolean = false) {
+    private fun sendSavedText(selected: NativeAskLocalChat.Message) {
         val main = mainConversationId ?: return
-        val origin = ui.server
-        if (askBusy() || askState.optString("conversationId") != main || ui.requestedAskConversation() != null) return
-        ui.work("", { localChat.first(origin, main) }) { message ->
-            localMessage = message
-            if (message != null && (!message.rejected || allowRejected) && ask.admitLocal(main, message, java.time.ZoneId.systemDefault().id)) {
-                submitAsk()
-            } else controlsAsk()
-        }
+        if (askBusy() || askOffline || localMessage != selected || ui.isWorking || !plainHome() || !currentConversationRead() ||
+            askState.optString("conversationId") != main || ui.requestedAskConversation() != null) return
+        if (!ask.admitLocal(main, selected, java.time.ZoneId.systemDefault().id)) return
+        localMessage = selected.copy(conversationId = main)
+        postAdmission(askState.getJSONObject("pending"), selected)
     }
 
     fun pollAsk() {
         if (currentPage != "ask" || detailBack != null || ui.client == null || question == null) return
         if (ui.isWorking) { ui.scheduleAskPoll(); return }
-        if (ask.hasPending()) { submitAsk(); return }
         val conversationId = askState.optString("conversationId")
         if (conversationId.isBlank()) { recoverMain(); return }
+        if (ask.hasPending()) {
+            // Reconcile only against a fresh page, never a retained turn or the POST endpoint.
+            loadConversation(conversationId)
+            return
+        }
         val id = ask.messageId()
         if (id.isBlank() || ask.status() in NativeAskRunState.terminal) {
+            // A restored conversation ID alone cannot identify the authorized
+            // main thread after the initial main lookup failed.
+            if (mainConversationId == null) { recoverMain(); return }
             // A conversation opened on another device can already contain accepted
             // turns. Refresh the page while any turn is still pending.
             val turns = lastConversation?.takeIf { it.optString("id") == conversationId }?.optJSONArray("turns")
             if (turns == null || (0 until turns.length()).any { turns.getJSONObject(it).optString("status") in NativeAskRunState.active } || hasRunningChatTask()) {
-                loadConversation(conversationId, lastConversationCursor) { submitLocalMessage() }
-            } else if (mainConversationId == null) recoverMain()
-            else submitLocalMessage()
+                loadConversation(conversationId, lastConversationCursor)
+            }
             return
         }
         // Returning to a tab must not replay a completed message and clear the next unsent draft.
@@ -819,22 +873,36 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
             } else receiveRun(message)
         }
     }
+    private fun bindHomeReceipts(local: List<ChatCaptureReceipt>) {
+        val matched = askState.optString("conversationId") == mainConversationId &&
+            ui.requestedAskConversation() == null && plainHome()
+        if (matched) askState.put("homeConnection", ui.connectionStamp) else askState.remove("homeConnection")
+        captureReceipts = if (matched) local else emptyList()
+    }
+
     private fun recoverMain() {
         val api = client
-        ui.work("", { api.get("/api/conversations/main").getString("id") }) { id ->
+        val selected = askState.optString("conversationId")
+        val home = ui.requestedAskConversation() == null && plainHome()
+        ui.work("", {
+            val id = api.get("/api/conversations/main").getString("id")
             check(UUID.fromString(id).toString() == id)
+            val local = if (home && (selected.isBlank() || selected == id)) readCaptureReceipts(api.server) else emptyList()
+            id to local
+        }) { (id, local) ->
             mainConversationId = id
-            clearOffline()
             if (askState.optString("conversationId").isBlank() && ui.requestedAskConversation() == null) {
                 ask.attachConversation(id)
-                persistAsk()
                 updateScope()
             }
+            bindHomeReceipts(local)
+            persistAsk()
+            messages?.let { renderCaptureReceipts(it, readOnly = true) }
             controlsAsk()
             val activeId = askState.optString("conversationId")
             ui.restoreAskHeader(activeId.isNotBlank() && activeId != id)
             activeId.takeIf(String::isNotBlank)?.let {
-                loadConversation(it, lastConversationCursor) { submitLocalMessage() }
+                loadConversation(it, lastConversationCursor)
             }
         }
     }
@@ -855,13 +923,16 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
         if (currentPage == "ask") update.conversationId?.let {
             if (askState.optString("conversationId") == it) loadConversation(it, lastConversationCursor) {
                 if (update.status in NativeAskRunState.active) ui.scheduleAskPoll()
-                else submitLocalMessage()
             }
         }
     }
     private fun loadConversation(id: String, cursor: String? = null, afterLoad: (() -> Unit)? = null) {
         val api = client
         val current = lastConversation
+        val main = mainConversationId == id
+        val local = if (main) captureReceipts else emptyList()
+        val pending = askState.optJSONObject("pending")?.let { JSONObject(it.toString()) }
+        val localId = askState.optString("localRequestId")
         ui.work(MoteI18n.text("正在读取对话…"), {
             val page = api.get("/api/conversations/" + encode(id) + "?limit=20" + (cursor?.let { "&cursor=" + encode(it) } ?: ""))
             // An older page is prepended only while the same revision is current.
@@ -877,11 +948,32 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
                 .takeIf { it.matches(Regex("^material:mat_[a-f0-9]{64}@[a-f0-9]{64}$")) }
             val label = material?.let { reference ->
                 val materialId = reference.substringAfter("material:").substringBefore('@')
-                runCatching { api.get("/api/materials/" + encode(materialId)).optString("title") }.getOrNull()
+                optionalChatRead { api.get("/api/materials/" + encode(materialId)).optString("title") }
             }
-            val tasks = runCatching { readChatTasks(api, "/api/conversations/" + encode(id) + "/assistant-tasks") }.getOrNull()
-            ChatPage(conversation, label, conflict, readChatDetails(api, conversation), tasks)
-        }) { (conversation, label, conflict, details, tasks) ->
+            val tasks = optionalChatRead { readChatTasks(api, "/api/conversations/" + encode(id) + "/assistant-tasks") }
+            check(conversation.getString("id") == id)
+            val receipt = if (pending != null) {
+                // Only the fetched page (or its replacement head) can confirm a submission.
+                val fresh = if (conflict) conversation else page
+                val turns = fresh.getJSONArray("turns")
+                val requestId = pending.getString("clientRequestId")
+                val match = (0 until turns.length()).mapNotNull(turns::optJSONObject)
+                    .firstOrNull { it.optString("clientRequestId") == requestId }
+                match?.let { CentralConversationMessage.fromTurn(it, id) }?.also {
+                    NativeAskRunState.validate(it, pending)
+                    if (localId == requestId) localChat.settle(api.server, localId)
+                }
+            } else null
+            val saved = if (main) localChat.peek(api.server, id) else null
+            ChatPage(conversation, label, conflict, readChatDetails(api, conversation), tasks, receipt, saved, withPreviews(local))
+        }) { (conversation, label, conflict, details, tasks, receipt, saved, previews) ->
+            if (askState.optString("conversationId") != id) return@work
+            captureReceipts = if (main && plainHome()) previews else emptyList()
+            localMessage = saved
+            if (receipt != null && pending != null &&
+                askState.optJSONObject("pending")?.optString("clientRequestId") == pending.getString("clientRequestId")) {
+                if (ask.receive(receipt, pending).clearDraft) question?.setText("")
+            }
             val scroll = if (lastConversation?.optString("id") == id) ui.askScrollPosition() else askState.optInt("scroll", Int.MAX_VALUE)
             clearOffline()
             lastConversation = JSONObject(conversation.toString())
@@ -892,15 +984,21 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
             ui.restoreContentScroll(scroll)
             if (conflict) ui.notice(MoteI18n.text("对话状态已变化，重新读取后继续"))
             afterLoad?.invoke()
+            // Each confirmed admission reloads the main conversation before
+            // advancing to the next explicit local send. A pending POST blocks it.
+            if (main && cursor == null && saved?.awaitingFirstSend == true && !ask.hasPending()) {
+                sendSavedText(saved)
+            }
         }
     }
     private fun renderConversation(conversation: JSONObject, materialLabel: String? = null) {
         val target = messages ?: return
         val id = conversation.getString("id")
+        if (id != mainConversationId) captureReceipts = emptyList()
+        pruneChatReceipts()
         ask.restoreScope(conversation); ask.scopeLabel(materialLabel); persistAsk(); updateScope()
         target.removeAllViews(); askFailureAction = null; askStreamViews.clear()
         val turns = conversation.getJSONArray("turns")
-        adoptPendingReceipt(turns, id)
         var activeStreamRunId: String? = null
         if (turns.length() == 0 && captureReceipts.isEmpty() && !ask.hasPending()) {
             ui.text(MoteI18n.text("想从留下的内容里找什么？"), NativeFontRole.TITLE_MOBILE, target).tag = "chat-empty"
@@ -1102,7 +1200,7 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
                                 if (cancelFlag.get() || askStreamRunId != runId) return@post
                                 stopAskStream()
                                 if (currentPage == "ask" && askState.optString("conversationId") == conversationId && !ui.isWorking) {
-                                    loadConversation(conversationId, lastConversationCursor) { submitLocalMessage() }
+                                    loadConversation(conversationId, lastConversationCursor)
                                 }
                             }
                         }
@@ -1111,21 +1209,6 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
                 }
             }
         }, "mote-ask-stream").start()
-    }
-    /** A lost admission response becomes a normal accepted message as soon as
-     * the conversation page contains the same client request id. */
-    private fun adoptPendingReceipt(turns: JSONArray, conversationId: String) {
-        val pending = askState.optJSONObject("pending") ?: return
-        // A staged local message settles its local copy against the admission endpoint.
-        if (askState.has("localRequestId")) return
-        val client = pending.optString("clientRequestId")
-        if (client.isBlank()) return
-        val match = (0 until turns.length()).mapNotNull(turns::optJSONObject)
-            .firstOrNull { it.optString("clientRequestId") == client } ?: return
-        val receipt = CentralConversationMessage.fromTurn(match, conversationId) ?: return
-        val update = runCatching { ask.receive(receipt, pending) }.getOrNull() ?: return
-        if (update.clearDraft) question?.setText("")
-        controlsAsk()
     }
     private fun retryQuestion(text: String) {
         if (askBusy() || question == null) return
@@ -1162,7 +1245,11 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
         parent.addView(row, LinearLayout.LayoutParams(-1, -2))
     }
 
-    private data class ChatPage(val conversation: JSONObject, val label: String?, val conflict: Boolean, val details: Map<String, ChatDetails>, val tasks: List<JSONObject>?)
+    private data class ChatPage(
+        val conversation: JSONObject, val label: String?, val conflict: Boolean,
+        val details: Map<String, ChatDetails>, val tasks: List<JSONObject>?,
+        val receipt: JSONObject?, val saved: NativeAskLocalChat.Message?, val previews: List<ChatCaptureReceipt>,
+    )
     private data class ChatDetails(
         val progress: JSONObject? = null,
         val calendarExpected: Boolean = false,
@@ -1170,6 +1257,11 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
         val tasksPath: String? = null,
         val tasks: List<JSONObject>? = null,
     )
+
+    private inline fun <T> optionalChatRead(read: () -> T): T? = runCatching(read).getOrElse {
+        if (it is CentralFailure && it.status in setOf(401, 403)) throw it
+        null
+    }
 
     private fun readChatDetails(api: CentralClient, conversation: JSONObject): Map<String, ChatDetails> {
         val id = conversation.getString("id")
@@ -1181,7 +1273,7 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
             val reference = result?.optJSONObject("currentAction")
                 ?.takeIf { it.optString("kind") in calendarKinds && MoteLink.runId(it.optString("id")) }
             val calendar = reference?.let {
-                runCatching { api.get("/api/actions/" + encode(it.getString("id"))) }.getOrNull()?.takeIf { action ->
+                optionalChatRead { api.get("/api/actions/" + encode(it.getString("id"))) }?.takeIf { action ->
                     val source = action.optJSONObject("ownerInstruction")
                     action.optString("id") == it.optString("id") && action.optString("kind") == it.optString("kind") &&
                         source?.optString("conversationId") == id && source.optString("messageId") == turnId &&
@@ -1191,14 +1283,14 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
             val runId = turn.optString("runId").takeIf { turn.optString("status") in NativeAskRunState.active && MoteLink.runId(it) }
             val progress = runId?.let {
                 val workId = "query:$it"
-                runCatching { api.get("/api/work-activity/" + encode(workId)) }.getOrNull()
+                optionalChatRead { api.get("/api/work-activity/" + encode(workId)) }
                     ?.takeIf { work -> work.optString("id") == workId }?.optJSONObject("progress")
             }
             val tasksPath = result?.optJSONObject("draft")?.optJSONObject("scope")?.let {
                 "/api/conversations/${encode(id)}/messages/${encode(turnId)}/assistant-tasks?scope=${encode(it.toString())}"
             }
             turnId to ChatDetails(progress, reference != null, calendar, tasksPath,
-                tasksPath?.let { runCatching { readChatTasks(api, it) }.getOrNull() })
+                tasksPath?.let { optionalChatRead { readChatTasks(api, it) } })
         }
     }
 
@@ -1229,11 +1321,24 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
     private fun renderPendingAdmission() {
         val target = messages ?: return
         target.findViewWithTag<View>("chat-pending")?.let(target::removeView)
-        val pending = askState.optJSONObject("pending") ?: return
+        target.findViewWithTag<View>("chat-saved")?.let(target::removeView)
+        val pending = askState.optJSONObject("pending")
+        if (pending == null) {
+            val saved = localMessage ?: return
+            if (askOffline || !plainHome() || !currentConversationRead() || mainConversationId != askState.optString("conversationId")) return
+            val panel = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL; tag = "chat-saved" }
+            ui.text(MoteI18n.text("还有未发送的内容"), NativeFontRole.SUPPORT, panel)
+            questionBubble(panel, saved.text)
+            ui.button(MoteI18n.text(if (saved.awaitingFirstSend) "发送" else "重试同一请求"), parent = panel) {
+                sendSavedText(saved)
+            }
+            target.addView(panel)
+            return
+        }
         target.findViewWithTag<View>("chat-empty")?.let(target::removeView)
         val group = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL; tag = "chat-pending" }
         questionBubble(group, pending.getString("question"))
-        chatCard(group, MoteComponents.row(ui, MoteGlyph.CLOCK, MoteI18n.text("排队中")))
+        chatCard(group, MoteComponents.row(ui, MoteGlyph.CLOCK, MoteI18n.text("结果尚未确认，检查或重试原请求")))
         target.addView(group)
     }
 
@@ -1366,45 +1471,82 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
         }
     }
 
-    private data class ChatCaptureReceipt(val id: String, val at: Long, val receipt: CapturePlugin.ChatReceipt, val preview: android.graphics.Bitmap?)
+    private data class ChatCaptureReceipt(
+        val id: String, val at: Long, val receipt: CapturePlugin.ChatReceipt, val preview: android.graphics.Bitmap?,
+        val expires: Long,
+    ) {
+        fun remaining(): Long {
+            val age = System.currentTimeMillis() - at
+            if (age < 0) return 0
+            return minOf(NativeAskLocalChat.RECEIPT_LIFETIME - age, expires - android.os.SystemClock.elapsedRealtime())
+        }
+    }
+
+    internal fun pruneChatReceipts() {
+        body.removeCallbacks(expireReceipts)
+        if (currentPage != "ask") return
+        captureReceipts = captureReceipts.filter { capture ->
+            if (capture.remaining() > 0) true else {
+                messages?.let { target ->
+                    target.findViewWithTag<View>("chat-capture:${capture.id}")?.let(target::removeView)
+                }
+                false
+            }
+        }
+        captureReceipts.minOfOrNull { it.remaining() }?.let { body.postDelayed(expireReceipts, it.coerceAtLeast(1)) }
+    }
 
     private fun readCaptureReceipts(origin: String): List<ChatCaptureReceipt> {
-        val store = ui.recordDraftStore()
-        return localChat.captures(origin).mapNotNull { (id, at) ->
-            val record = store.record(id) ?: return@mapNotNull null
-            if (record.getString("server").let { it.isNotBlank() && it != origin }) return@mapNotNull null
+        val recent = localChat.captures(origin)
+        val records = ui.recordDraftStore().records(recent.map { it.first })
+        return recent.mapNotNull { (id, at) ->
+            val record = records[id] ?: return@mapNotNull null
+            if (record.getString("server") != origin) return@mapNotNull null
             val receipt = CapturePlugin.chatReceipt(record)
-            val preview = receipt.attachmentId?.let { runCatching { CapturePreview.decode(store.bytes(it), 256) }.getOrNull() }
-            ChatCaptureReceipt(id, at, receipt, preview)
+            val remaining = NativeAskLocalChat.RECEIPT_LIFETIME - (System.currentTimeMillis() - at)
+            ChatCaptureReceipt(id, at, receipt, null, android.os.SystemClock.elapsedRealtime() + remaining)
         }.sortedBy { it.at }
+    }
+
+    private fun withPreviews(receipts: List<ChatCaptureReceipt>) = receipts.map { capture ->
+        val attachment = capture.receipt.attachmentId
+        if (attachment == null || capture.preview != null || capture.remaining() <= 0) capture
+        else capture.copy(preview = runCatching { CapturePreview.decode(ui.recordDraftStore().bytes(attachment), 256) }.getOrNull())
     }
 
     fun refreshChatCaptures() {
         if (currentPage != "ask" || messages == null) return
+        if (ui.requestedAskConversation() != null || !plainHome() ||
+            askState.optString("conversationId").let { it.isNotBlank() && it != mainConversationId }) return
         val origin = ui.server
-        ui.work("", { readCaptureReceipts(origin) }) {
+        val confirmed = lastConversation != null && !askOffline
+        ui.work("", {
+            val local = readCaptureReceipts(origin)
+            if (confirmed) withPreviews(local) else local
+        }) {
             captureReceipts = it
             val current = lastConversation?.takeIf { it.optString("id") == askState.optString("conversationId") }
             if (current != null) renderConversation(current, ask.scopeLabel())
-            else messages?.let(::renderCaptureReceipts)
+            else messages?.let { target -> renderCaptureReceipts(target, readOnly = true) }
             ui.restoreContentScroll(Int.MAX_VALUE)
         }
     }
 
-    private fun renderCaptureReceipts(target: LinearLayout) {
+    private fun renderCaptureReceipts(target: LinearLayout, readOnly: Boolean = askOffline) {
+        pruneChatReceipts()
         for (index in target.childCount - 1 downTo 0) {
             if (target.getChildAt(index).tag?.toString()?.startsWith("chat-capture:") == true) target.removeViewAt(index)
         }
-        captureReceipts.forEach { renderCaptureReceipt(target, it) }
+        captureReceipts.forEach { renderCaptureReceipt(target, it, readOnly) }
     }
 
-    private fun renderCaptureReceipt(target: LinearLayout, capture: ChatCaptureReceipt) {
+    private fun renderCaptureReceipt(target: LinearLayout, capture: ChatCaptureReceipt, readOnly: Boolean = false) {
         val (id, _, receipt, preview) = capture
         val label = MoteI18n.text("已记下")
         val open = {
             if (!ui.isWorking) ui.startActivity(android.content.Intent(ui, CaptureRecordsActivity::class.java).putExtra("recordId", id))
         }
-        if (preview != null) {
+        if (preview != null && !readOnly) {
             val photo = LinearLayout(ui).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.END; tag = "chat-capture:$id"
                 addView(ImageView(ui).apply {
@@ -1430,7 +1572,8 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
             MoteGlyph.PHOTO -> MoteI18n.text("图片")
             else -> receipt.name.orEmpty().ifBlank { MoteI18n.text("记录") }
         }
-        chatCard(target, MoteComponents.row(ui, receipt.glyph, title, value = label) { open() }).tag = "chat-capture:$id"
+        chatCard(target, MoteComponents.row(ui, receipt.glyph, title, value = label,
+            chevron = !readOnly, onClick = if (readOnly) null else ({ _: View -> open() }))).tag = "chat-capture:$id"
     }
 
     private fun chatCard(target: LinearLayout, row: View): LinearLayout = MoteComponents.group(ui).apply {
@@ -1792,6 +1935,7 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
     companion object {
         private val calendarKinds = setOf("calendar.create", "calendar.update", "calendar.cancel", "calendar.complete")
         fun showLocalChat(ui: CentralContent, origin: String) {
+            if (origin.isNotBlank()) ui.work("", { NativeAskPlugin.localChat(ui).bindOrigin(origin) }) {}
             val restored = ui.consumeLocalChatDraft()
             val input = buildChatInput(ui, ui.askComposer(), restored?.first.orEmpty(), {
                 val field = ui.root.findViewWithTag<EditText>("ask-input") ?: return@buildChatInput

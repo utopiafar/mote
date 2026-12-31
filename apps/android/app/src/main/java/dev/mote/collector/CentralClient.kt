@@ -77,7 +77,9 @@ internal class CentralClient(
     val server: String,
     private val token: String,
     private val transport: (String, String, ByteArray?, String, String) -> Pair<Int, JSONObject?> = { method, url, body, credential, mime ->
-        HttpJson.requestBytes(method, url, body, credential, mime, 8 * 1024 * 1024)
+        // Interactive mutations are only retryable by the owner, even after a lost response.
+        HttpJson.requestBytes(method, url, body, credential, mime, 8 * 1024 * 1024,
+            oneShot = method !in setOf("GET", "HEAD"))
     },
     private val active: () -> Boolean = { true },
     private val unauthorized: () -> Unit = {},

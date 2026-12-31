@@ -6,7 +6,7 @@ export {sourceItemKinds};
 import {sourceMetadataSchema} from './metadata.js';
 import {boundedJsonRecordSchema} from './event-time.js';
 import {isBrowserEvidenceUrl,sourceProviderMetadataSchema} from './browser-evidence.js';
-export {browserEvidenceSchema,isBrowserEvidenceUrl,type BrowserEvidence} from './browser-evidence.js';
+export {browserEvidenceSchema,isBrowserEvidenceUrl,type BrowserEvidence,type SourceProviderMetadata} from './browser-evidence.js';
 export {
   boundedJsonRecordSchema,
   effectiveContentTimeMs,

@@ -86,15 +86,19 @@ internal class AssistantNotificationReader(private val client: CentralClient) {
         val next = if (value.isNull("nextCursor")) null else value.getString("nextCursor").also { require(it.length in 1..1000) }
         return Page((0 until items.length()).map { AssistantCardPreview.read(items.getJSONObject(it)) }, next)
     }
-    fun card(id: String, markRead: Boolean = false): AssistantCardPreview {
+    fun card(id: String, markRead: Boolean = false, current: () -> Boolean = { true }): AssistantCardPreview {
         require(MoteLink.uuidId(id) != null)
-        val path = "/api/assistant-cards/$id"
-        val card = AssistantCardPreview.read(client.get("$path?$scope")); require(card.id == id)
+        val card = AssistantCardPreview.read(client.get("/api/assistant-cards/$id?$scope")); require(card.id == id)
         // Reading the OS projection is read-only. Only the owner's card click
         // sends feedback to the card store, the one cross-device read-state authority.
-        if (!markRead || card.readAt != null) return card
+        return if (markRead) confirm(card, current) else card
+    }
+    fun confirm(card: AssistantCardPreview, current: () -> Boolean): AssistantCardPreview {
+        val id = card.id
+        require(MoteLink.uuidId(id) != null)
+        if (card.readAt != null || !current()) return card
         return try {
-            AssistantCardPreview.read(client.post("$path/feedback?$scope", JSONObject().put("expectedRevision", card.revision).put("action", "read"))).also { require(it.id == id && it.readAt != null) }
+            AssistantCardPreview.read(client.post("/api/assistant-cards/$id/feedback?$scope", JSONObject().put("expectedRevision", card.revision).put("action", "read"))).also { require(it.id == id && it.readAt != null) }
         } catch (error: CentralFailure) {
             if (error.status == 409) card(id) else throw error
         }

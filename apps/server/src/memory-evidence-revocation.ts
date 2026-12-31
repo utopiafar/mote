@@ -5,7 +5,7 @@ import {recordMemoryOperationChange} from './memory-storage-schema.js';
 import {recordMemoryLifecycleEvent} from './memory-lifecycle-events.js';
 import type {PgDatabase} from './pg-database.js';
 import type {ReleasedMemoryOriginal} from './memory-original-retention.js';
-import {bumpProjectionRevision} from './projection-revisions.js';
+import {bumpKnownMemoryRows,bumpProjectionRevision} from './projection-revisions.js';
 import {lockEvidence} from './pg-evidence.js';
 
 export async function reconcileSupersededMemoryJobs(db:PgDatabase,batchIds:readonly string[],reason:string){
@@ -111,8 +111,8 @@ export async function retireMemoryProducts(db:PgDatabase,ids:readonly string[],d
       await tx.run("DELETE FROM evidence_links WHERE (owner_type='memory' AND owner_id=ANY($1)) OR (target_type='item' AND target_id=ANY($1))",[ids]);
       await removeReleaseFingerprints(tx,ids);
       await recordMemoryOperationChange(db,ids);
-    }
-    await bumpProjectionRevision(db,'memory-results','assistant','ideas-base');
+      await bumpProjectionRevision(db,'memory-results','assistant','ideas-base');
+    }else await bumpKnownMemoryRows(db,ids,'assistant','ideas-base');
   });
 }
 

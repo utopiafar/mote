@@ -172,7 +172,7 @@ internal class LibrarySourceView(private val activity: MoteActivity, private val
                     readState.centralFailed(readEpoch, LibraryReadState.Stream.SOURCES,
                         LibraryReadState.centralFailure(error, CentralAccess.resolve(activity).client == null))
                     val withdrawn = LibraryReadState.withdrawn(error)
-                    if (!withdrawn && retained != null && current.client != null) {
+                    if (!withdrawn && error !is java.io.IOException && retained != null && current.client != null) {
                         projection = requireNotNull(retained)
                         retained = null
                         originalMore = false; materialMore = false; candidates.clear()

@@ -122,6 +122,7 @@ object SyncHttpClient {
         collectorSending: Boolean = false,
         maxResponseBytes: Int? = null,
         bodyFile: File? = null,
+        oneShot: Boolean = false,
         onUpload: ((Long) -> Unit)? = null,
     ): Call {
         require(bodyFile == null || body == null)
@@ -132,7 +133,7 @@ object SyncHttpClient {
         val requestBody = when {
             bodyFile != null -> MeteredFileBody(bodyFile, contentType, meter)
             body != null || method in setOf("POST", "PUT", "PATCH") ->
-                MeteredRequestBody(body ?: ByteArray(0), contentType, meter)
+                MeteredRequestBody(body ?: ByteArray(0), contentType, meter, oneShot)
             else -> null
         }
         val request = Request.Builder().url(url)
@@ -141,8 +142,9 @@ object SyncHttpClient {
             .tag(CallScope::class.java, owner.get())
             .apply { headers.forEach { (name, value) -> header(name, value) } }
             .build()
-        val executor = if (connectTimeoutMs == null && readTimeoutMs == null && callTimeoutMs == null) client
+        val executor = if (!oneShot && connectTimeoutMs == null && readTimeoutMs == null && callTimeoutMs == null) client
         else client.newBuilder().apply {
+            if (oneShot) retryOnConnectionFailure(false)
             connectTimeoutMs?.let { connectTimeout(it, TimeUnit.MILLISECONDS) }
             readTimeoutMs?.let { readTimeout(it, TimeUnit.MILLISECONDS) }
             callTimeoutMs?.let { callTimeout(it, TimeUnit.MILLISECONDS) }
@@ -156,6 +158,7 @@ object SyncHttpClient {
         val request = chain.request()
         val path = request.url.encodedPath
         TransferRequestGuard.check()
+        if (request.body?.isOneShot() == true) return chain.proceed(request)
         val router = EndpointRouter.instance ?: return chain.proceed(request)
         val eligible = path.startsWith("/api/") && path != "/api/sync/endpoints" && path != "/api/health" &&
             !path.startsWith("/api/login/") && !path.startsWith("/api/connections/") &&
@@ -282,7 +285,9 @@ private class MeteredRequestBody(
     private val bytes: ByteArray,
     contentType: String?,
     private val meter: ((Long) -> Unit)?,
+    private val oneShot: Boolean,
 ) : RequestBody() {
+    override fun isOneShot() = oneShot
     private val mediaType = contentType?.toMediaTypeOrNull()
     override fun contentType() = mediaType
     override fun contentLength(): Long = bytes.size.toLong()
