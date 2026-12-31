@@ -1,4 +1,4 @@
-import type {PgDatabase} from './pg-database.js';
+import {allocateSequence,type PgDatabase} from './pg-database.js';
 import {
   ALL_SCOPES, ASSISTANT_REVISION, CONNECTIONS_REVISION, FOLLOWUP_REVISION, IDEAS_BASE_REVISION,
   IDEAS_CONTENT_REVISION, IDEAS_STARTED_REVISION, LIBRARY_REVISION, MEMORY_RESULTS_REVISION,
@@ -71,7 +71,24 @@ function projectionScopes(scopes:readonly ProjectionScope[]){
 // increments. Acquire the union of projection rows last, in canonical order,
 // after journal allocation and domain writes (including released savepoints).
 const increments=new Map<string,number>();
+const deviceContacts='device_contacts';
 function pendingRevision(db:PgDatabase,scope:string){return db.cached(increments,scope)??0;}
+
+// A small commit can prove that a Memory search was unaffected.
+// Only inserts and updates preserving search text and all evidence device IDs qualify.
+// Retain IDs alone, and only for the last fully accounted-for revision span.
+const memoryWrites=new Map<string,{bumps:number;ids:readonly string[]}>();
+const lastMemoryWrite=new WeakMap<PgDatabase,{from:string;to:string;ids:readonly string[]}>();
+export function bumpKnownMemoryRows(db:PgDatabase,ids:readonly string[],...also:ProjectionScope[]){
+  const prior=db.cached(memoryWrites,MEMORY_RESULTS_REVISION);
+  if(db.inTransaction&&ids.length&&(prior?.ids.length??0)+ids.length<=100)
+    db.stage(memoryWrites,MEMORY_RESULTS_REVISION,{bumps:(prior?.bumps??0)+1,ids:[...(prior?.ids??[]),...ids]});
+  return bumpProjectionRevision(db,MEMORY_RESULTS_REVISION,...also);
+}
+export function changedMemoryRows(db:PgDatabase,from:string,to:string){
+  const change=lastMemoryWrite.get(db);
+  if(!db.inTransaction&&change&&change.from===from&&change.to===to)return change.ids;
+}
 
 async function publish(db:PgDatabase,scopes:readonly ProjectionScope[],deltas:number[]){
   const rows=await db.all<{name:string;value:number}>(`
@@ -81,9 +98,20 @@ async function publish(db:PgDatabase,scopes:readonly ProjectionScope[],deltas:nu
     UPDATE projection_revisions p SET value=p.value+delta.n
     FROM locked JOIN unnest($1::text[],$2::bigint[]) AS delta(name,n) USING(name)
     WHERE p.name=locked.name RETURNING p.name,p.value`,[scopes,deltas]);
+  const results=rows.find(row=>row.name===MEMORY_RESULTS_REVISION);
+  if(results){
+    const writes=db.cached(memoryWrites,MEMORY_RESULTS_REVISION);
+    // Any unclassified increment, including a deletion, invalidates this proof.
+    if(writes&&writes.bumps===deltas[scopes.indexOf(MEMORY_RESULTS_REVISION)]){
+      const from=String(BigInt(results.value)-BigInt(writes.bumps)),to=String(results.value);
+      db.afterCommit(()=>{lastMemoryWrite.set(db,{from,to,ids:[...new Set(writes.ids)]});});
+    }else db.afterCommit(()=>{lastMemoryWrite.delete(db);});
+  }
   db.afterCommit(()=>{for(const row of rows)notifyProjection(row.name,row.value,db);});
 }
 async function flushRevisions(db:PgDatabase){
+  const contacts=pendingRevision(db,deviceContacts);
+  if(contacts)await allocateSequence(db,deviceContacts,contacts);
   const scopes=ALL_SCOPES.filter(scope=>pendingRevision(db,scope)>0);
   await publish(db,scopes,scopes.map(scope=>pendingRevision(db,scope)));
 }
@@ -96,17 +124,35 @@ export async function bumpProjectionRevision(db:PgDatabase,...scopes:readonly Pr
   db.beforeCommit(flushRevisions,'projection');
 }
 
+// Each contact-only heartbeat publishes one connections increment and its
+// derived nav increment. Count that pair in the same transaction, even when
+// other writes advance either projection before the transaction commits.
+export function bumpDeviceContactRevision(db:PgDatabase){
+  db.stage(increments,deviceContacts,pendingRevision(db,deviceContacts)+1);
+  return bumpProjectionRevision(db,CONNECTIONS_REVISION);
+}
+
 export async function readProjectionRevision(db:PgDatabase,scope:ProjectionScope){
   const row=await db.get<{value:number}>('SELECT value FROM projection_revisions WHERE name=$1',[scope]);
   if(!row)throw new Error('Missing projection revision '+scope);
   return row.value+pendingRevision(db,scope);
 }
 
-export async function projectionFence(db:PgDatabase,scopes:readonly ProjectionScope[]=ALL_SCOPES){
+export function projectionFence(db:PgDatabase,scopes:readonly ProjectionScope[]=ALL_SCOPES){
+  return readFence(db,scopes,false);
+}
+
+export function workspaceProjectionFence(db:PgDatabase){
+  return readFence(db,ALL_SCOPES,true);
+}
+
+async function readFence(db:PgDatabase,scopes:readonly ProjectionScope[],workspace:boolean){
+  const value=workspace?`(value - CASE WHEN name IN ('${CONNECTIONS_REVISION}','${NAV_REVISION}')
+    THEN coalesce((SELECT value FROM change_sequences WHERE name='${deviceContacts}'),0) ELSE 0 END)`:'value';
   // Direct privacy changes do not necessarily publish a projection event.
   // Fingerprint the excluded set in the same snapshot, using its partial index.
   const rows=await db.all<{name:string;value:string}>(`
-    SELECT name,value::text FROM projection_revisions WHERE name=ANY($1::text[])
+    SELECT name,${value}::text AS value FROM projection_revisions WHERE name=ANY($1::text[])
     UNION ALL
     SELECT 'excluded',encode(sha256(convert_to(coalesce(string_agg(length(id)||':'||id,'' ORDER BY id),''),'UTF8')),'hex') FROM items WHERE privacy_excluded`,[scopes]);
   const revisions=new Map(rows.map(row=>{

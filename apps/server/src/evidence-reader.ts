@@ -14,6 +14,7 @@ import {scopeRecord,scopeRecords,withinEvidenceScope} from './evidence-scope-rec
 import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextMetadata,attributionContextSchema,sourceContentTime,sourceContextPins,parseEvidenceRef,evidenceRefId,formatEvidenceRef,formatArtifactRef,parseArtifactRef,sourceItemKinds,sourceTextFormat,decodeSourceText,codingMessageBodySegments,moteConversationSourceId,type AttributionContext,type SourceContextDeclaration,type CaptureRecord,type QueryScope} from '@mote/shared';
 import {ContextToolError,createFactAnchorScope,episodeMemberReadKind,type ContextReader,type OpeningStandingIndexEntry,type QueryInput} from '@mote/agent';
 import {ContextReadService} from './context-read-service.js';
+import {readCurrentMemoryDetails} from './current-memory.js';
 import {captureMemoryFunnelInput,createCaptureMemoryFunnel,isSystemInterface} from './capture-memory-funnel.js';
 import {isSystemScreenshotSurface} from './screenshot-ocr-policy.js';
 import {StoreError,type EvidenceStore as Store,type Range} from './evidence-store.js';
@@ -78,10 +79,10 @@ import {authoredRecordProjection,SOURCE_ITEM_ORGANIZER_VERSION} from './material
 import {memorySchema,type Memory} from './memory-schema.js';
 import type {MemoryRecipeBinding} from './memory-strategy-contract.js';
 import type {ManualMemoryInputPlanRequest} from './memory-input-plans.js';
-import {releasedMemoryOriginal,memoryWithOriginalAvailability} from './memory-original-retention.js';
+import {releasedMemoryOriginal,memoryOriginalAvailabilityBatch,memoryWithOriginalAvailability} from './memory-original-retention.js';
 import {combineSourceContextDependencies,sourceContextDeclarationsIntact,sourceContextDependenciesCurrent} from './source-context-lineage.js';
 import type {projectWorkPage} from './assistant-understanding.js';
-import type {CaptureRead,CaptureContextRead,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryReadQuery,MemoryReadExposure,MemoryCategoryFilter,MemoryInputAccess,MemoryMaterialRequest,MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
+import type {CaptureRead,CaptureContextRead,ContextMemoryRevision,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryReadQuery,MemoryReadExposure,MemoryCategoryFilter,MemoryInputAccess,MemoryMaterialRequest,MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
 export type {MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
 const attributionMetadata=(context:AttributionContext)=>JSON.stringify(attributionContextMetadata(context));
 function sameNonSourceAttribution(current:AttributionContext|undefined,recorded:AttributionContext|undefined):boolean {
@@ -131,10 +132,12 @@ function rangeCaptureAdmission(store:Store){
 // decisions are populated only by the host for this read, never by a caller.
 type EvidenceBatchViews={
   scoped:Map<string,MaterialMember[]|undefined>;heads:Map<string,CaptureRecord|undefined>;
+  workbenchMembers?:true;
   parts?:Awaited<ReturnType<MemoryStore['lineageEvidence']>>['parts'];
   currentMaterials?:ReadonlySet<string>;
   nonFiles?:ReadonlySet<string>;
   sourceKinds?:Map<string,string>;
+  routes?:Map<string,readonly RecipeExposureRoute[]|undefined>;
   captures?:ReadonlyMap<string,CaptureRecord>;
   membersAllowed?:Map<string,boolean>;
   memoryRoutes?:Map<string,{kind:string;routes:readonly RecipeExposureRoute[]|undefined}>;
@@ -146,6 +149,7 @@ type MemoryLineageBatch={
   proofs?:Awaited<ReturnType<MemoryStore['lineageEvidence']>>;
   metadata?:Map<string,CaptureRecord>;
   receipts?:Set<string>;
+  directCaptures?:{tombstoned:(sourceId:string,externalId:string)=>boolean};
   allowed?:Map<CaptureRecord,Map<EvidenceOperation,boolean>>;
   fingerprints?:Map<CaptureRecord,string>;
 };
@@ -154,9 +158,14 @@ function memoryLineageBatch():MemoryLineageBatch {
     declarations:{sources:new Map(),intact:new Map()},current:new Map(),ancestors:new Map()};
 }
 const ownerChatMemory=Symbol('owner chat Memory');
+const contextDiscovery:MemoryReadExposure=Object.freeze({policy:defaultEvidenceExposurePolicy,operation:'discover'});
+const contextMemoryFilter={status:'published',layer:'memory',includeHistory:false,includeStale:false,excludeWithdrawn:true,asOf:undefined} as const;
+const workbenchDiscovery=Symbol('workbench Memory discovery');
+const MEMORY_SCAN_PAGES=20;
+const WORKBENCH_MEMORY_MIN_BATCH=20;
 type MemoryListItem=Awaited<ReturnType<MemoryStore['page']>>['items'][number];
 export type MemoryPageArgs=MemoryReadQuery;
-export type MemoryExposure=MemoryReadExposure&{[ownerChatMemory]?:true};
+export type MemoryExposure=MemoryReadExposure&{[ownerChatMemory]?:true;[workbenchDiscovery]?:{pagesLeft:number}};
 export class MemoryOriginalWithdrawn extends StoreError {
   constructor(){super('Memory invalidated by original deletion',410);}
 }
@@ -237,8 +246,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const hidden=new Set(denied.map(row=>row.id));
     return records.filter(record=>!hidden.has(record.provenance?.sourceId??''));
   }
-  withReadMetadata<T>(read:()=>T):T {
-    return this.materials?this.materials.withReadMetadata(read):read();
+  withReadMetadata<T>(read:()=>T,fresh=false):T {
+    return this.materials?this.materials.withReadMetadata(read,fresh):read();
   }
   authorityEpoch():string {
     return `${this.sources.authorityEpoch()}:${this.sourcePipelines?.authorityEpoch()??''}`;
@@ -264,7 +273,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       const active=current&&(fastOwnerMembership&&prior?.ref===current.ref?(currentMaterialIds?.has(record.id)?record:undefined):await this.currentMaterialAnchor(record,current,metadataOnly,currentMaterialIds));
       const material=active?current:includeHistorical?prior:undefined;
       if(!material)return [];
-      if(batchViews&&!batchViews.scoped.has(material.ref))batchViews.scoped.set(material.ref,(await this.scopedMaterial(material.ref,scope,batchViews.captures))?.members);
+      if(batchViews&&!batchViews.scoped.has(material.ref))batchViews.scoped.set(material.ref,(await this.scopedMaterial(material.ref,scope,batchViews))?.members);
       const members=batchViews?batchViews.scoped.get(material.ref):(await this.scopedMaterial(material.ref,scope))?.members;
       if(!members)return [];
       const selected=active??record;
@@ -348,10 +357,14 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       ?await this.ownerMemoryPage(args)
       :await this.agentMemoryPage(args,exposure);
     if(args.level!=='detail')return page;
+    const availability=exposure[workbenchDiscovery]?await memoryOriginalAvailabilityBatch(this.store,
+      page.items.flatMap(item=>'evidence' in item?item.evidence.map(proof=>proof.id):[])):undefined;
     const items:Memory[]=[];
     for(const metadata of page.items){
-      try{items.push(await memoryWithOriginalAvailability(this.store,ownerArchive||!('evidence' in metadata)?await this.memories.get(metadata.id):metadata));}
-      catch(error){if(!(error instanceof StoreError&&error.statusCode===404))throw error;}
+      try{
+        const card=ownerArchive||!('evidence' in metadata)?await this.memories.get(metadata.id):metadata;
+        items.push(await memoryWithOriginalAvailability(this.store,card,availability));
+      }catch(error){if(!(error instanceof StoreError&&error.statusCode===404))throw error;}
     }
     const present=await this.memoryListStillPresent(items,ownerArchive||exposure[ownerChatMemory]===true);
     const pageTotal='total' in page&&typeof page.total==='number'?page.total:undefined;
@@ -360,6 +373,51 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   }
   async ownerChatMemoryPage(args:MemoryPageArgs={}){
     return await this.memoryPageAsync(args,false,{policy:defaultEvidenceExposurePolicy,operation:'discover',[ownerChatMemory]:true});
+  }
+  /** Context owns the scan budget. Yield even an empty catalog page so it
+   * can charge filtered candidates and size the prefix before another read. */
+  async contextMemoryPage(args:Range&{query?:string}){
+    return this.memoryPageAsync({...args,...contextMemoryFilter,level:'detail'},false,contextDiscovery);
+  }
+  private async contextMemoryFence(){
+    this.assertOpen();
+    const [results,excluded]=await projectionFence(this.store.db,[MEMORY_RESULTS_REVISION]);
+    if(!results||!excluded)throw new StoreError('Memory revision unavailable',409);
+    return {results,authority:JSON.stringify([excluded,this.authorityEpoch(),this.store.invalidation.authorityVersion()])};
+  }
+  async contextMemoryRevision(scope:Range&{query?:string}):Promise<ContextMemoryRevision>{
+    const fence=await this.contextMemoryFence(),startedAt=Date.now();
+    const expiresAt=await this.memories.nextTimedVisibilityBoundary(new Date(startedAt).toISOString(),{...scope,...contextMemoryFilter});
+    return {...fence,startedAt,expiresAt};
+  }
+  /** Reauthorize the delivered prefix independently of discovery. A catalog
+   * change can also affect ordering or continuation outside these IDs. */
+  async contextMemoriesCurrent(items:Memory[],scope:Range&{query?:string},revision:ContextMemoryRevision){
+    this.assertOpen();
+    return this.withReadMetadata(async()=>{
+      const candidates=await this.memoryCatalogCandidates(items,scope,false);
+      if(candidates.length!==items.length)return false;
+      const ids=items.map(card=>card.id),links=await this.memoryDependencyIds(ids),batch=memoryLineageBatch();
+      for(const card of candidates){
+        if(!await this.memoryPageCardVisible(card,links.get(card.id),scope,contextDiscovery,batch))return false;
+      }
+      const present=await this.memoryListStillPresent(candidates,false);
+      if(present.length!==items.length)return false;
+      // Read current validity after all presence and policy checks. Match the
+      // entire authorized detail, including its version and fingerprint.
+      const latest=await this.memories.getMany(ids,{...scope,...contextMemoryFilter});
+      if(!items.every(card=>isDeepStrictEqual(card,latest.get(card.id))))return false;
+      const current=await this.contextMemoryFence();
+      if(current.authority!==revision.authority)return false;
+      if(current.results!==revision.results){
+        // Prove the entire catalog delta misses the query, including cards
+        // preceding the pins and the lookahead, without another catalog page.
+        if(!await this.memories.changesOutsideSearch(revision.results,current.results,scope.query,scope.deviceId)||
+          !isDeepStrictEqual(current,await this.contextMemoryFence()))return false;
+      }
+      const now=Date.now();
+      return now>=revision.startedAt&&now<revision.expiresAt;
+    },true);
   }
   async assertMemoryReadable(cards:readonly Memory[],policy?:EvidenceExposurePolicy){
     this.assertOpen();
@@ -385,7 +443,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     return await this.withReadMetadata(async ()=>{
       const links=await this.memoryDependencyIds(ids);
       const originals=[...new Set([...links.values()].flat())];
-      const batch=await this.topicLineageBatch(ids.map(id=>cards.get(id)!),originals);
+      const batch=await this.prepareMemoryLineageBatch(ids.map(id=>cards.get(id)!),originals,{});
       // Scoped archive membership must not borrow the unscoped live view.
       const views=scope&&EvidenceReader.isEmptyRange(scope)?batch.batchViews:undefined;
       const membership=scope&&await this.memoryOriginalsInScope(originals,scope,true,views);
@@ -408,7 +466,9 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     });
   }
 
-  private async topicLineageBatch(cards:Memory[],dependencies:string[]){
+  /** Each batch belongs to one visibility pass and one scope. Only cited
+   * anchors need bodies, while the remaining links need scoped metadata. */
+  private async prepareMemoryLineageBatch(cards:readonly Memory[],dependencies:string[],scope:Range,batch=memoryLineageBatch()){
     const anchors=[...new Set(cards.flatMap(card=>card.evidenceIds))];
     const proofs=await this.memories.lineageEvidence(anchors,dependencies);
     const ids=new Set([...dependencies,...anchors]);
@@ -424,10 +484,10 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     // The archive still counts *all* representations to reject ambiguity.
     const metadata=new Map(captures);
     const refs=dependencies.filter(id=>!captures.has(id)).map(id=>formatEvidenceRef('capture',id));
-    for(const record of await this.readEvidence(refs,{},false,batchViews,'metadata')){
+    for(const record of await this.readEvidence(refs,scope,false,batchViews,'metadata')){
       if(!metadata.has(record.id))metadata.set(record.id,record);
     }
-    return {...memoryLineageBatch(),batchViews,proofs,metadata,receipts,current:proofs.current,ancestors:proofs.ancestors,
+    return {...batch,batchViews,proofs,metadata,receipts,current:proofs.current,ancestors:proofs.ancestors,
       allowed:new Map<CaptureRecord,Map<EvidenceOperation,boolean>>(),fingerprints:new Map<CaptureRecord,string>()};
   }
 
@@ -805,10 +865,18 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           AND ${historicalCaptureSql(this.store.db,true)} AND ${sourceCaptureCurrentSql('i.id')}`,[id]));
     };
     const captureAllowed=async (record:CaptureRecord,operation=exposure.operation,metadataOnly=false)=>{
-      if(!batch?.allowed||metadataOnly)return await this.captureExposure(record,operation,exposure.policy,'capture',metadataOnly,materialAccess,allowPausedSource);
+      if(!batch?.allowed||metadataOnly)return await this.captureExposure(record,operation,exposure.policy,'capture',metadataOnly,materialAccess,allowPausedSource,
+        batch?.batchViews.workbenchMembers?batch.batchViews:undefined);
       let checks=batch.allowed.get(record);
       if(!checks)batch.allowed.set(record,checks=new Map());
-      if(!checks.has(operation))checks.set(operation,await this.captureExposure(record,operation,exposure.policy,'capture',false,materialAccess,allowPausedSource,batch.batchViews));
+      if(!checks.has(operation)){
+        if(batch.directCaptures){
+          // This window proved both representations are direct non-file captures.
+          const p=record.provenance;
+          if(p?.sourceId&&p.externalId&&batch.directCaptures.tombstoned(p.sourceId,p.externalId))return false;
+          checks.set(operation,await this.capturePolicy(record,operation,exposure.policy,'capture',batch.batchViews));
+        }else checks.set(operation,await this.captureExposure(record,operation,exposure.policy,'capture',false,materialAccess,allowPausedSource,batch.batchViews));
+      }
       return checks.get(operation)!;
     };
     const proofs=batch?.proofs;
@@ -836,7 +904,12 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       return (strictProof||allowPausedSource||anchor.provenance?.uri?.startsWith('material:'))&&!memoryEvidenceProofMatches(anchor,proof,batch?.fingerprints);
     }))return false;
     const materialAncestors=new Set<string>();
-    for(const id of lineage.evidenceIds){if(batch?.receipts&&!batch.receipts.has(id))continue;const release=await releasedMemoryOriginal(this.store,id);if(release?.materialId)for(const original of release.identity.origins)materialAncestors.add(original);}
+    // A direct window has no indirect dependencies to cover with a Material receipt.
+    if(!batch?.directCaptures)for(const id of lineage.evidenceIds){
+      if(batch?.receipts&&!batch.receipts.has(id))continue;
+      const release=await releasedMemoryOriginal(this.store,id);
+      if(release?.materialId)for(const original of release.identity.origins)materialAncestors.add(original);
+    }
     for(const anchor of anchors){
       if(allowPausedSource&&!await currentEvidence(anchor.id)||!await captureAllowed(anchor))return false;
       // readEvidenceIfCurrent checked this exact canonical record already.
@@ -855,7 +928,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       if(record.privacy.excluded||!withinEvidenceScope(record,scope)||!await currentEvidence(id))return false;
       if(!batch?.batchViews.nonFiles?.has(id)&&!await fileAttachmentAvailable(this.store,id,true))return false;
       const p=record.provenance;
-      if(await this.isSourceTombstoned(p?.sourceId,p?.externalId)&&!await readableFile(id))return false;
+      if(!batch?.directCaptures&&await this.isSourceTombstoned(p?.sourceId,p?.externalId)&&!await readableFile(id))return false;
       if(direct.has(id)||!materialAncestors.has(id)){
         if(!await captureAllowed(record))return false;
       }else if(record.source==='screen'||record.source==='ui_page'){
@@ -1177,8 +1250,22 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const result=await this.context(records);
     return (await this.evidenceById([id],args)).length?result:[];
   }
+  // Resolve the whole page independently on each side of the policy lookup.
+  // Files, chunks and file links keep the entire page on the per-member path.
+  private async workbenchMemberPage(items:readonly MaterialMember[],stage:'availability'|'scope'){
+    if(!this.files||!items.length)return;
+    const ids:string[]=[];
+    for(const member of items){
+      const id=member.kind==='capture'&&evidenceRefId(member.ref,'capture');
+      if(!id)return;
+      ids.push(id);
+    }
+    const records=stage==='scope'?await scopeRecords(this.store,ids):undefined;
+    const nonFiles=await this.files.nonFileEvidenceIds(ids);
+    if(ids.every(id=>nonFiles.has(id)))return {captures:records&&new Map(records.map(record=>[record.id,record]))};
+  }
   /** A formal material is visible only when every original member remains in scope. */
-  private async scopedMaterial(ref:string,scope:Range,captures?:ReadonlyMap<string,CaptureRecord>):Promise<{material:MaterialRecord;members:MaterialMember[]}|undefined> {
+  private async scopedMaterial(ref:string,scope:Range,batch?:EvidenceBatchViews):Promise<{material:MaterialRecord;members:MaterialMember[]}|undefined> {
     const material=await this.materials?.get(ref);if(!material)return;
     if(scope.sourceId&&material.origin.sourceId!==scope.sourceId)return;
     if(scope.sourceIds!==undefined&&!scope.sourceIds.includes(material.origin.sourceId))return;
@@ -1195,11 +1282,14 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const members:MaterialMember[]=[];
     for(let offset=0;offset<material.memberCount;offset+=200){
       const page=offset?await this.materials!.members(material.ref,{offset,limit:200}):firstPage;
+      const ordinary=batch?.workbenchMembers?(await this.workbenchMemberPage(page.items,'scope'))?.captures:undefined;
       for(const member of page.items){
         if(member.kind!=='capture')return;
         const id=evidenceRefId(member.ref,'capture');if(!id)return;
-        const record=captures?.get(id)??await scopeRecord(this.store,id);
-        if(!record||!withinEvidenceScope(record,memberScope)||await this.files?.fileForRead(id)&&!await this.files!.readableFile(id))return;
+        // A missing row in this page's live scope read is a denial.
+        const record=ordinary?ordinary.get(id):batch?.captures?.get(id)??await scopeRecord(this.store,id);
+        if(!record||!withinEvidenceScope(record,memberScope))return;
+        if(!ordinary&&await this.files?.fileForRead(id)&&!await this.files!.readableFile(id))return;
         const first=sourceContentTime(record),last=record.stateSeries?.samples.at(-1)?.at??first;
         if(scope.after&&Date.parse(first)<Date.parse(scope.after)||scope.before&&Date.parse(last)>=Date.parse(scope.before))return;
         members.push(member);
@@ -1265,9 +1355,9 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const known=kinds?.get(sourceId);if(known)return known;
     try{const kind=(await this.sources.getSource(sourceId)).kind;kinds?.set(sourceId,kind);return kind;}catch(error){if(!isAbsentSource(error))throw error;return fallback;}
   }
-  private async materialKind(material:MaterialRecord){
+  private async materialKind(material:MaterialRecord,kinds?:Map<string,string>){
     const builtin=material.kind==='mote.screen-segment'?'screen':material.kind==='mote.coding-session'?'coding-agent':'material';
-    return await this.sourceKind(material.origin.sourceId,builtin);
+    return await this.sourceKind(material.origin.sourceId,builtin,kinds);
   }
   // Only trusted policy declarations cross the worker boundary. A missing or
   // stopped provider must retain its deny-by-default semantics on disk reads.
@@ -1293,8 +1383,11 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     if(this.sourceItemRecipes)return this.sourceItemRecipes.routesForSourceId(sourceId);
     return this.sourcePipelines?.registry.declared(fallbackKind)?[]:undefined;
   }
-  private async exposureAllows(context:EvidenceExposureContext,policy:EvidenceExposurePolicy){
-    return policy.allows(context,await this.recipeRoutes(context.sourceKind,context.sourceId));
+  private async exposureAllows(context:EvidenceExposureContext,policy:EvidenceExposurePolicy,routes?:EvidenceBatchViews['routes']){
+    if(!routes)return policy.allows(context,await this.recipeRoutes(context.sourceKind,context.sourceId));
+    const key=JSON.stringify([context.sourceKind,context.sourceId]);
+    if(!routes.has(key))routes.set(key,await this.recipeRoutes(context.sourceKind,context.sourceId));
+    return policy.allows(context,routes.get(key));
   }
   /** Owner deletion rules carry derived text, not a grant to seed raw originals.
    * Check their retained lineage against current source revocation. */
@@ -1331,32 +1424,60 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     }
     const rest=[...remaining];if(rest.length)groups.push(rest);return groups;
   }
-  /** Validate every disclosed dependency without loading its body. Reuse only
-   * within this check: the next external request/commit gets a fresh
-   * view, including current source tombstones and attachment/Material policy. */
-  async contextDependenciesAllowed(ids:readonly string[],policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy,historical=false,retiredIds?:ReadonlySet<string>,releasedDeletionContextIds?:ReadonlySet<string>,ownerChatScope?:Range):Promise<boolean> {
-    const selected=[...new Set(ids)],encoded=JSON.stringify(selected),db=this.store.db;
-    if(!selected.length)return true;
-    const anchors=this.materials?await db.all(`SELECT e.content_text AS id,e.item_id AS material_id,e.revision,(e.metadata_json#>>'{block_id}') AS block_id FROM jsonb_array_elements_text($1::jsonb) wanted
-      JOIN material_state e ON e.id='me:'||wanted.value AND e.kind='material_evidence'
-      JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head'
-      JOIN material_state r ON r.id='mr:'||e.item_id||'@'||e.revision AND r.kind='material_revision'
-      WHERE h.current AND ${historical?'TRUE':"CAST((r.metadata_json#>>'{sequence}') AS INTEGER)>=CAST(COALESCE((h.metadata_json#>>'{min_visible_sequence}'),'1') AS INTEGER)"} AND (
-        EXISTS(SELECT 1 FROM material_state b WHERE b.kind='material_block' AND b.item_id=e.item_id AND b.revision=e.revision AND (b.metadata_json->>'block_id')=(e.metadata_json->>'block_id') AND (b.metadata_json->>'anchor_id')=e.content_text)
-        OR EXISTS(SELECT 1 FROM material_state b WHERE b.kind='material_block_version' AND b.item_id=e.item_id AND b.revision=e.revision AND (b.metadata_json->>'block_id')=(e.metadata_json->>'block_id') AND (b.metadata_json->>'anchor_id')=e.content_text))`,[encoded]) as {id:string;material_id:string;revision:string;block_id:string}[]:[];
-    const fileChunks=this.files?await db.all(`SELECT c.id,c.item_id AS capture_id FROM jsonb_array_elements_text($1::jsonb) wanted JOIN item_chunks c ON c.id=wanted.value
-      JOIN item_outputs a ON a.id=(c.metadata_json#>>'{artifact_id}') AND a.kind='file_artifact'
-      JOIN file_control_state v ON v.id='fv:'||c.item_id AND v.kind='file_version' WHERE a.current`,[encoded]) as {id:string;capture_id:string}[]:[];
+  /** Never inherit another link's Material snapshots or retained claims. */
+  async currentContextDependencyAllowed(id:string,policy:EvidenceExposurePolicy):Promise<boolean>{
+    return await this.withReadMetadata(()=>this.memories.isCurrentEvidence(id),true)&&
+      await this.withReadMetadata(()=>this.contextDependenciesAllowed([id],policy),true);
+  }
+  /** Resolve the live representation again after all async policy calls.
+   * This includes a block's uncited Material members and a chunk's parent. */
+  async currentScopedEvidenceIds(ids:readonly string[],scope:Range){
+    if(!ids.length)return new Set<string>();
+    const refs=ids.map(id=>formatEvidenceRef('capture',id));
+    const records=await this.withReadMetadata(()=>this.readEvidence(refs,scope,false,undefined,'metadata'),true);
+    return new Set(records.map(record=>record.id));
+  }
+  /** Batch only independent workbench display grants. Commands and complex
+   * identities use the same single-record check, in delivery order. */
+  async allowedContextDependencyIds(ids:readonly string[],policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy,scope:Range={}):Promise<Set<string>>{
+    const selected=[...new Set(ids)],allowed=new Set<string>();
+    if(!selected.length)return allowed;
+    const read=async()=>{
+      const {check,live,captures,batchable}=await this.dependencyEvidence(selected,policy,'independent');
+      const {derived}=await this.store.contextDerivedRows(selected);
+      const simple=new Set(selected.filter(id=>!derived.has(id)&&batchable(id)));
+      const current=await this.memories.currentEvidenceIds([...simple]);
+      const singles:string[]=[],anchors:string[]=[];
+      for(const id of selected){
+        if(!simple.has(id)){
+          if(await this.currentContextDependencyAllowed(id,policy))singles.push(id);
+        }else if(current.has(id)&&await check(id)){
+          if(captures.has(id))allowed.add(id);
+          else anchors.push(id);
+        }
+      }
+      const active=await live();
+      for(const id of allowed)if(!active.has(id))allowed.delete(id);
+      for(const id of await this.materials?.currentEvidenceIds(anchors)??[])allowed.add(id);
+      for(const id of await this.currentScopedEvidenceIds(singles,scope))allowed.add(id);
+      return allowed;
+    };
+    return this.withReadMetadata(read,true);
+  }
+  private async dependencyEvidence(selected:string[],policy:EvidenceExposurePolicy,mode:'independent'|'group'|'historical'){
+    const historical=mode==='historical',independent=mode==='independent';
+    const {anchors,fileChunks}=await this.store.contextDependencyRows(selected,{materials:!!this.materials,files:!!this.files,historical});
     const captureIds=[...new Set([...selected,...fileChunks.map(chunk=>chunk.capture_id)])];
     // Historical cards may cite a superseded source version. The historical
     // query still enforces source grants, exclusions, attachments and deletion.
     const metadataFor=async (ids:readonly string[])=>historical?this.store.historicalEvidence(ids,true):this.store.evidenceMetadata(ids);
     const captures=new Map((await metadataFor(captureIds)).map(record=>[record.id,record]));
-    const attachments=this.files?await fileAttachmentVersions(this.store,captureIds):undefined;
     const anchorMap=new Map(anchors.map(anchor=>[anchor.id,anchor])),chunkMap=new Map(fileChunks.map(chunk=>[chunk.id,chunk]));
-    const derived=new Set((await db.all(`SELECT wanted.value id FROM jsonb_array_elements_text($1::jsonb) wanted WHERE
-      EXISTS(SELECT 1 FROM memories m WHERE m.id=wanted.value) OR EXISTS(SELECT 1 FROM item_outputs a WHERE a.id=wanted.value AND a.kind IN ('ctx_artifact','file_artifact'))`,[encoded])).map(row=>String(row.id)));
-    const metadata=new Map<string,MaterialRecord|undefined>(),materialAllowed=new Map<string,boolean>(),fileAllowed=new Map<string,boolean>(),attachmentAllowed=new Map<string,boolean>(),headDeleted=new Map<string,boolean>();
+    const facts=independent?await this.dependencyFacts(captureIds,captures,anchors.filter(a=>!captures.has(a.id)&&!chunkMap.has(a.id))):undefined;
+    const metadata=facts?.metadata??new Map<string,MaterialRecord|undefined>();
+    const fileAccess=facts?.fileAccess;
+    const attachments=this.files||independent?await fileAttachmentVersions(this.store,facts?.ids??captureIds):undefined;
+    const materialAllowed=new Map<string,boolean>(),fileAllowed=new Map<string,boolean>(),attachmentAllowed=new Map<string,boolean>(),headDeleted=new Map<string,boolean>();
     const material=async (ref:string)=>{if(!metadata.has(ref))metadata.set(ref,await this.materials?.authorizationMetadata(ref));return metadata.get(ref);};
     const attachment=async (id:string)=>{
       if(!attachments)return await fileAttachmentAvailable(this.store,id,true);
@@ -1365,36 +1486,129 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       return attachmentAllowed.get(capture)!;
     };
     const tombstone=async (sourceId:string,externalId:string)=>{
+      if(facts)return facts.deleted(sourceId,externalId);
       const key=JSON.stringify([sourceId,externalId]);
       if(!headDeleted.has(key))headDeleted.set(key,await this.isSourceTombstoned(sourceId,externalId));
       return headDeleted.get(key)!;
     };
-    const allowMaterial=async (current:MaterialRecord)=>{if(!materialAllowed.has(current.ref))materialAllowed.set(current.ref,await this.materialExposure(current,'expand',policy,undefined,false,undefined,true)&&await policy.allows({sourceKind:await this.materialKind(current),sourceId:current.origin.sourceId,representation:'material',operation:'expand',phase:current.coverage.state}));return materialAllowed.get(current.ref)!;};
+    const nonFiles=new Set(facts?.ids.filter(id=>!fileAccess?.has(id)&&!attachments?.has(id)));
+    const batch:EvidenceBatchViews|undefined=facts?{scoped:facts.scoped,heads:new Map(),sourceKinds:new Map(),routes:new Map(),
+      membersAllowed:new Map(),nonFiles}:undefined;
+    // Only direct captures (including readable file versions) and current
+    // blocks of a single non-file capture have no further grants to resolve.
+    const batchable=(id:string)=>{
+      if(!facts||attachments?.has(id)||chunkMap.has(id))return false;
+      const capture=captures.get(id),anchor=anchorMap.get(id);
+      if(capture){
+        const p=capture.provenance;
+        return !anchor&&(nonFiles.has(id)||fileAccess?.get(id)===id)&&!p?.uri?.startsWith('material:')&&
+          !(p?.sourceId&&p.externalId&&metadata.get(materialId(p.sourceId,p.externalId)));
+      }
+      if(!anchor||!nonFiles.has(id))return false;
+      const head=metadata.get(anchor.material_id);
+      if(!head||head.revision!==anchor.revision)return false;
+      const member=facts.scoped.get(head.ref)?.[0];
+      const original=member?.kind==='capture'&&evidenceRefId(member.ref,'capture');
+      return Boolean(original&&nonFiles.has(original));
+    };
+    const allowMaterial=async (current:MaterialRecord)=>{
+      if(!independent&&materialAllowed.has(current.ref))return materialAllowed.get(current.ref)!;
+      const allowed=await this.materialExposure(current,'expand',policy,undefined,false,undefined,true,false,batch)&&
+        await policy.allows({sourceKind:await this.materialKind(current,batch?.sourceKinds),sourceId:current.origin.sourceId,representation:'material',operation:'expand',phase:current.coverage.state});
+      if(!independent)materialAllowed.set(current.ref,allowed);
+      return allowed;
+    };
     const allowRecord=async (record:CaptureRecord,attachmentId=record.id)=>{
       if(record.privacy.excluded||!await attachment(attachmentId))return false;
-      if(await this.files?.fileForRead(attachmentId)&&!await this.files!.readableFile(attachmentId)){
+      if(!batch&&await this.files?.fileForRead(attachmentId)&&!await this.files!.readableFile(attachmentId)){
         if(!historical||!await this.fileHistoricalObservationAllowed(attachmentId,{kind:'all'},policy))return false;
       }
-      const p=record.provenance;if(p?.sourceId&&p.externalId&&await tombstone(p.sourceId,p.externalId))return Boolean(await this.files?.readableFile(record.id)&&await this.captureExposure(record,'expand',policy,'capture',true));
-      const current=p?.sourceId&&p.externalId?await material(materialId(p.sourceId,p.externalId)):undefined;
-      return current?await allowMaterial(current):await this.captureExposure(record,'expand',policy,'capture',true);
+      const p=record.provenance;
+      if(p?.sourceId&&p.externalId){
+        if(await tombstone(p.sourceId,p.externalId)){
+          if(!(fileAccess?fileAccess.get(record.id):await this.files?.readableFile(record.id)))return false;
+        }else{
+          const current=await material(materialId(p.sourceId,p.externalId));
+          if(current)return allowMaterial(current);
+        }
+      }
+      return batch?this.capturePolicy(record,'expand',policy,'capture',batch):this.captureExposure(record,'expand',policy,'capture',true);
     };
+    // Only an unrecognized identity may fall through to a derived claim.
+    // A failed capture, anchor or chunk proof is a definitive denial.
+    const check=async (id:string):Promise<boolean|undefined>=>{
+      const capture=captures.get(id);if(capture)return allowRecord(capture);
+      const anchor=anchorMap.get(id);
+      if(anchor){
+        const prior=await material(historical?anchor.material_id:`material:${anchor.material_id}@${anchor.revision}`),current=prior&&await material(prior.id);
+        return Boolean(prior&&current&&await attachment(id)&&!await tombstone(prior.origin.sourceId,prior.id)&&await allowMaterial(current));
+      }
+      const chunk=chunkMap.get(id);
+      if(!chunk)return;
+      if(fileAllowed.has(chunk.capture_id))return fileAllowed.get(chunk.capture_id)!;
+      const parent=captures.get(chunk.capture_id);
+      const allowed=Boolean(parent&&await allowRecord({...parent,id,provenance:parent.provenance?{...parent.provenance,layer:'derived'}:undefined},chunk.capture_id));
+      fileAllowed.set(chunk.capture_id,allowed);
+      return allowed;
+    };
+    const live=async()=>{
+      // Batched memberPages require the same fresh delivery check as members().
+      if(facts)await this.materials?.assertMetadataDeliveries(facts.bounded.filter(m=>batch?.membersAllowed?.has(m.ref)));
+      return historical?new Set((await metadataFor([...captures.keys()])).map(r=>r.id)):this.store.currentEvidenceIds([...captures.keys()]);
+    };
+    return {check,live,captures,batchable};
+  }
+  private async dependencyFacts(captureIds:string[],captures:Map<string,CaptureRecord>,anchors:{material_id:string;revision:string}[]){
+    const origins=[...captures.values()].flatMap(({provenance:p})=>p?.sourceId&&p.externalId?[{sourceId:p.sourceId,externalId:p.externalId}]:[]);
+    const heads=new Set([...origins.map(p=>materialId(p.sourceId,p.externalId)),...anchors.map(a=>a.material_id)]);
+    const pinned=new Set(anchors.map(a=>`material:${a.material_id}@${a.revision}`));
+    const metadata=await this.materials?.authorizationMetadataFor([...heads,...pinned]);
+    for(const ref of pinned){
+      const prior=metadata?.get(ref);
+      if(prior)origins.push({sourceId:prior.origin.sourceId,externalId:prior.id});
+    }
+    const bounded:MaterialRecord[]=[];
+    for(const id of new Set(anchors.map(anchor=>anchor.material_id))){
+      const head=metadata?.get(id);
+      if(head?.memberCount===1&&!await this.materials?.derivation(head.ref))bounded.push(head);
+    }
+    const scoped=await this.materials?.memberPages(bounded)??new Map<string,MaterialMember[]>();
+    const wanted=new Set(captureIds);
+    for(const members of scoped.values())for(const member of members){
+      const id=member.kind==='capture'&&evidenceRefId(member.ref,'capture');
+      if(id)wanted.add(id);
+    }
+    const ids=[...wanted];
+    return {metadata,bounded,scoped,ids,fileAccess:await this.files?.fileAccessForEvidence(ids),deleted:await this.sources.tombstonedItems(origins)};
+  }
+  /** Validate every disclosed dependency without loading its body. Reuse only
+   * within this check: the next external request/commit gets a fresh
+   * view, including current source tombstones and attachment/Material policy. */
+  async contextDependenciesAllowed(ids:readonly string[],policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy,historical=false,retiredIds?:ReadonlySet<string>,releasedDeletionContextIds?:ReadonlySet<string>,ownerChatScope?:Range):Promise<boolean> {
+    const selected=[...new Set(ids)],db=this.store.db;
+    if(!selected.length)return true;
+    const {check,live,captures}=await this.dependencyEvidence(selected,policy,historical?'historical':'group');
+    const pins=new Map<string,Memory>();
     const retainedClaims=new Set<string>();
     const pausedClaims=new Set<string>();
     const paused=ownerChatScope?await this.memorySourceRevokedIds(selected):undefined;
     const withdrawn=ownerChatScope?await this.withdrawnMemoryIds(selected):undefined;
-    const cards=await db.all('SELECT id,json FROM memories WHERE id IN (SELECT value FROM jsonb_array_elements_text($1::jsonb))',[encoded]);
-    const originals=await this.memoryDependencyIds(cards.map(row=>String(row.id)));
+    // A correction can commit during metadata or revocation checks.
+    // Only cards used for exceptions must still be published at delivery.
+    const {cards,derived}=await this.store.contextDerivedRows(selected);
+    const originals=await this.memoryDependencyIds(cards.map(row=>row.id));
     for(const row of cards){
       const card=memorySchema.parse(row.json);
       const dependencies=originals.get(card.id)??[];
       if(ownerChatScope&&paused?.has(card.id)&&!withdrawn?.has(card.id)){
         if(card.status!=='published'||card.supersededBy||!await this.memoryLineageVisible(card,await this.memoryLineage(card,dependencies),ownerChatScope,false,{policy,operation:'expand',[ownerChatMemory]:true}))return false;
+        pins.set(card.id,card);
         for(const id of dependencies)pausedClaims.add(id);
         continue;
       }
       if(!await asyncSome(dependencies,async id=>await releasedMemoryOriginal(this.store,id)))continue;
       if(card.status!=='published'||card.supersededBy||!await this.memoryLineageVisible(card,await this.memoryLineage(card,dependencies),{},false,{policy,operation:'expand'}))return false;
+      pins.set(card.id,card);
       for(const id of dependencies)if(await releasedMemoryOriginal(this.store,id))retainedClaims.add(id);
     }
     for(const id of selected){
@@ -1408,18 +1622,14 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         if(!await this.exposureAllows(retired.scope,policy))return false;
         continue;
       }
-      const capture=captures.get(id);if(capture){if(!await allowRecord(capture))return false;continue;}
-      const anchor=anchorMap.get(id);
-      if(anchor){const prior=await material(historical?anchor.material_id:`material:${anchor.material_id}@${anchor.revision}`),current=prior&&await material(prior.id);
-        if(!prior||!current||!await attachment(id)||await tombstone(prior.origin.sourceId,prior.id)||!await allowMaterial(current))return false;continue;}
-      const chunk=chunkMap.get(id);
-      if(chunk){if(!fileAllowed.has(chunk.capture_id)){const parent=captures.get(chunk.capture_id);fileAllowed.set(chunk.capture_id,Boolean(parent&&await allowRecord({...parent,id,provenance:parent.provenance?{...parent.provenance,layer:'derived'}:undefined},chunk.capture_id)));}if(!fileAllowed.get(chunk.capture_id))return false;continue;}
+      const allowed=await check(id);
+      if(allowed!==undefined){if(!allowed)return false;continue;}
       if(retainedClaims.has(id)||releasedDeletionContextIds?.has(id)&&await this.deletionContextAllowed(id,policy))continue;
       if(!derived.has(id))return false;
     }
-    const live=historical?new Set((await metadataFor([...captures.keys()])).map(r=>r.id)):
-      await this.store.currentEvidenceIds([...captures.keys()]);
-    return [...captures.keys()].every(id=>live.has(id));
+    const current=await live();
+    if(![...captures.keys()].every(id=>current.has(id)))return false;
+    return (await this.store.matchingMemoryPinIds(pins,'published')).size===pins.size;
   }
   private async fileObservationAllowed(id:string,scope:QueryScope,policy:EvidenceExposurePolicy,mode:'reference'|'historical'|'tombstone'):Promise<boolean> {
     const record=(await (mode==='reference'?this.store.ownerArchiveEvidence([id],true):this.store.historicalEvidence([id],true)))[0],p=record?.provenance;
@@ -1548,10 +1758,11 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   }
   private async materialMembersAvailable(material:MaterialRecord,metadataOnly=false,allowPausedSource=false,batch?:EvidenceBatchViews):Promise<boolean> {
     if(!this.materials)return false;
-    const members=batch?.scoped.get(material.ref);
+    const members=batch?.workbenchMembers?undefined:batch?.scoped.get(material.ref);
     for(let offset=0;offset<material.memberCount;offset+=200){
       const items=members?.length===material.memberCount?members.slice(offset,offset+200):(await this.materials.members(material.ref,{offset,limit:200})).items;
       if(items.length!==Math.min(200,material.memberCount-offset))return false;
+      if(batch?.workbenchMembers&&await this.workbenchMemberPage(items,'availability'))continue;
       for(const member of items){
         if(member.kind==='capture'){
           const id=evidenceRefId(member.ref,'capture');if(!id)return false;
@@ -1590,9 +1801,13 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     // A tombstone revokes model access to every historical revision of that
     // source item. Owner archive/history APIs can still inspect those bytes.
     if(await this.isSourceTombstoned(provenance?.sourceId,provenance?.externalId)&&(!fileId||representation==='image'))return false;
-    const sourceKind=record.source==='screen'||record.source==='ui_page'?'screen':provenance?.document?.coding?'coding-agent':await this.sourceKind(provenance?.sourceId,record.source);
+    return this.capturePolicy(record,operation,policy,representation);
+  }
+  private async capturePolicy(record:CaptureRecord,operation:EvidenceOperation,policy:EvidenceExposurePolicy,representation:EvidenceRepresentation,batch?:EvidenceBatchViews){
+    const provenance=record.provenance;
+    const sourceKind=record.source==='screen'||record.source==='ui_page'?'screen':provenance?.document?.coding?'coding-agent':await this.sourceKind(provenance?.sourceId,record.source,batch?.sourceKinds);
     const phase:EvidencePhase=record.ocr?.status==='pending'?'pending':record.ocr?.status==='failed'?'partial':'complete';
-    return await this.exposureAllows({sourceKind,sourceId:provenance?.sourceId,deviceId:record.deviceId,representation,operation,phase},policy);
+    return await this.exposureAllows({sourceKind,sourceId:provenance?.sourceId,deviceId:record.deviceId,representation,operation,phase},policy,batch?.routes);
   }
   /** The built-in authored organizer binds a logical Material to one current
    * owner capture. A string prefix alone is never an authorization claim. */
@@ -1655,8 +1870,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       material.coverage.state==='partial'&&material.coverage.reason==='visible_window'&&
       required?.length===1&&['source-body','daily-events'].includes(required[0]);
     const phase=planning||readyPageBody?'complete':required&&material.coverage.state==='pending'?'partial':material.coverage.state;
-    const context:EvidenceExposureContext={sourceKind:selected?.kind??await this.materialKind(material),sourceId:material.origin.sourceId,representation:'material',operation,phase};
-    return selected?await policy.allows(context,selected.routes):await this.exposureAllows(context,policy);
+    const context:EvidenceExposureContext={sourceKind:selected?.kind??await this.materialKind(material,batch?.sourceKinds),sourceId:material.origin.sourceId,representation:'material',operation,phase};
+    return selected?await policy.allows(context,selected.routes):await this.exposureAllows(context,policy,batch?.routes);
   }
   private async agentSegments(input:Parameters<Store['archive']['page']>[0],policy:EvidenceExposurePolicy,operation:EvidenceOperation='discover'){
     const args=input??{};
@@ -1961,31 +2176,130 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     }
     return {summary:{totalSessions,interactiveSessions,singleTurnSessions,...(emptySessions?{emptySessions}:{}),...(truncated?{truncated:true}:{})},refs};
   }
+  private async visibleWorkbenchMemories(cards:readonly Memory[],links:ReadonlyMap<string,string[]>,scope:Range,exposure:MemoryExposure){
+    const shared=new Map<string,MemoryLineageBatch>(),batch=memoryLineageBatch();
+    const visible=(card:Memory)=>this.memoryPageCardVisible(card,links.get(card.id),scope,exposure,shared.get(card.id)??'workbenchCard');
+    // A block's links need not include every member of its Material. Only
+    // direct captures can share proofs, and only within this visibility pass.
+    const direct=await asyncFilter(cards,async card=>{
+      const ids=links.get(card.id);
+      return ids?.length&&ids.length===card.evidenceIds.length&&ids.every(id=>card.evidenceIds.includes(id))&&
+        !card.evidence.some(e=>!ids.includes(e.id)||e.fileId||e.fileEvidence||e.uri?.startsWith('material:'))&&
+        this.memoryCodingScopeMatches(scope,card.scopeRefs)&&await this.memoryDeclarationsCurrent(card.evidence,batch.declarations);
+    });
+    if(!direct.length)return asyncFilter(cards,visible);
+    const ids=[...new Set(direct.flatMap(card=>card.evidenceIds))];
+    const prepared=await this.prepareMemoryLineageBatch(direct,ids,scope,batch);
+    const {captures}=prepared.batchViews,{byId,ambiguous}=prepared.proofs;
+    if(!this.files){
+      // Readers without a file service still have to check attachment parents.
+      const attachments=await fileAttachmentVersions(this.store,ids);
+      prepared.batchViews.nonFiles=new Set(ids.filter(id=>!attachments.has(id)&&byId.get(id)?.source!=='file'));
+    }
+    for(const card of direct)if(card.evidenceIds.every(id=>{
+      const record=byId.get(id),capture=captures?.get(id);
+      return record&&capture&&!ambiguous.has(id)&&!record.provenance?.uri?.startsWith('material:')&&
+        prepared.batchViews.nonFiles?.has(id)&&record.provenance?.sourceId===capture.provenance?.sourceId&&
+        record.provenance?.externalId===capture.provenance?.externalId;
+    }))shared.set(card.id,prepared);
+    const sharedIds=(group:readonly Memory[])=>[...new Set(group.flatMap(card=>shared.has(card.id)?card.evidenceIds:[]))];
+    const origins=sharedIds(direct).flatMap(id=>{
+      const p=byId.get(id)?.provenance;
+      return p?.sourceId&&p.externalId?[{sourceId:p.sourceId,externalId:p.externalId}]:[];
+    });
+    prepared.directCaptures={tombstoned:await this.sources.tombstonedItems(origins)};
+    prepared.batchViews.routes=new Map();
+    const allowed=await asyncFilter(cards,visible);
+    // An earlier policy lookup can supersede a later capture in this window.
+    // Check live IDs after authorization, before counting cards toward the limit.
+    const current=await this.store.currentEvidenceIds(sharedIds(allowed));
+    return allowed.filter(card=>!shared.has(card.id)||card.evidenceIds.every(id=>current.has(id)));
+  }
+  private async memoryPageCardVisible(card:Memory,dependencies:string[]|undefined,scope:Range,exposure:MemoryExposure,batch:MemoryLineageBatch|'workbenchCard'){
+    const lineage=await this.memoryLineage(card,dependencies??[]);
+    const isolated=batch==='workbenchCard',checks=isolated?memoryLineageBatch():batch;
+    if(isolated)checks.batchViews.workbenchMembers=true;
+    const read=()=>this.memoryLineageVisible(card,lineage,scope,false,exposure,exposure.operation==='memory',checks);
+    return this.withReadMetadata(read,isolated);
+  }
+  async workbenchMemoryDetails(scope:QueryScope,options:{id?:string;limit:number}){
+    // Refills share the catalog scan budget. Each pass still resolves fresh proofs.
+    const budget={pagesLeft:MEMORY_SCAN_PAGES};
+    const discovery:MemoryExposure=Object.freeze({policy:defaultEvidenceExposurePolicy,operation:'discover',[workbenchDiscovery]:budget});
+    let items:Memory[]=[],cursor:string|undefined;
+    for(;;){
+      const page=await readCurrentMemoryDetails({
+        memoryPageAsync:args=>this.memoryPageAsync(args,false,discovery),
+      },scope,{...options,cursor,limit:options.limit-items.length});
+      // A refill can also invalidate earlier pins. Recheck the assembled page
+      // independently and resume after the last candidate consumed.
+      items=await this.recheckCurrentMemories([...items,...page.items],scope);
+      if(options.id||items.length===options.limit||!page.nextCursor||page.nextCursor===cursor||budget.pagesLeft===0)
+        return {...page,items};
+      cursor=page.nextCursor;
+    }
+  }
+  /** Recheck the exact details without carrying original or authorization
+   * snapshots across the async read. */
+  private async recheckCurrentMemories(items:readonly Memory[],scope:QueryScope):Promise<Memory[]>{
+    this.assertOpen();
+    if(!items.length||scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0)return [];
+    const {kind,...bounds}=scope;
+    const filter:MemoryPageArgs={...bounds,status:'published',layer:'memory',includeHistory:false,includeStale:false,excludeWithdrawn:true};
+    const exposure:MemoryExposure={policy:defaultEvidenceExposurePolicy,operation:'discover'};
+    const matches=(card:Memory,pin?:Memory)=>pin!==undefined&&pin.version===card.version&&pin.fingerprint===card.fingerprint;
+    const read=async()=>{
+      const current=await this.memories.getMany(items.map(card=>card.id),filter);
+      const candidates=await this.memoryCatalogCandidates(items.flatMap(pin=>{
+        const card=current.get(pin.id);
+        return card&&matches(card,pin)?[card]:[];
+      }),filter,false);
+      if(!candidates.length)return [];
+      const links=await this.memoryDependencyIds(candidates.map(card=>card.id));
+      const visible=await this.visibleWorkbenchMemories(candidates,links,filter,exposure);
+      const present=await this.memoryListStillPresent(visible,false);
+      // A correction or a validity boundary can intervene during lineage checks.
+      // Let getMany evaluate the current time again and keep the original projection.
+      const latest=await this.memories.getMany(present.map(card=>card.id),filter);
+      return items.filter(card=>matches(card,latest.get(card.id)));
+    };
+    return this.withReadMetadata(read,true);
+  }
   private async agentMemoryPage(args:MemoryPageArgs,exposure:MemoryExposure){
     return await this.withReadMetadata(async ()=>{
       const limit=Math.min(100,Math.max(1,args.limit??30));
       const items:MemoryListItem[]=[];
-      const ownerChat=exposure[ownerChatMemory]===true;
+      const ownerChat=exposure[ownerChatMemory]===true,workbench=exposure[workbenchDiscovery];
+      // Single-pass readers must check dependencies after anchor authorization
+      // and skip retired cards before counting them towards the page limit.
       const batch=memoryLineageBatch();
       let cursor=args.cursor;
-      for(let scan=0;scan<20;scan++){
+      const pages=exposure===contextDiscovery?1:(workbench?.pagesLeft??MEMORY_SCAN_PAGES);
+      for(let scan=0;scan<pages;scan++){
+        if(workbench)workbench.pagesLeft--;
         const page=await this.memoryCatalogPage({...args,level:'overview',cursor,limit:100},ownerChat);
-        const ids=page.items.map(item=>item.id),dependencies=await this.memoryDependencyIds(ids);
-        // Recheck the same validity window during hydration. A wall-clock
-        // read here would silently drop a card selected at the query time.
-        const cards=await this.memories.getMany(ids,{asOf:args.asOf,includeHistory:args.includeHistory,
-          status:args.status,excludeWithdrawn:true});
-        if(ownerChat)batch.paused=await this.memorySourceRevokedIds(ids);
-        for(let index=0;index<page.items.length;index++){
-          const memory=page.items[index],card=cards.get(memory.id);
-          if(!card)continue;
-          const lineage=await this.memoryLineage(card,dependencies.get(card.id)??[]);
-          if(!await this.memoryLineageVisible(card,lineage,args,false,exposure,exposure.operation==='memory',batch))continue;
-          // Reuse the canonical card validated in this batch.
-          items.push(args.level==='detail'?card:memory);
-          if(items.length===limit){
-            const more=index<page.items.length-1||page.nextCursor!==null;
-            return {items,nextCursor:more?await this.memories.cursorFor(memory.id,args.order):null};
+        let index=0;
+        while(index<page.items.length){
+          // Batch sparse refills even for one slot. Advance only through consumed candidates below.
+          const group=workbench?page.items.slice(index,index+Math.max(WORKBENCH_MEMORY_MIN_BATCH,limit-items.length)):page.items;
+          const ids=group.map(item=>item.id),dependencies=await this.memoryDependencyIds(ids);
+          // Hydration must respect the same validity window as the query.
+          const cards=await this.memories.getMany(ids,{asOf:args.asOf,includeHistory:args.includeHistory,
+            status:args.status,excludeWithdrawn:true});
+          if(ownerChat)batch.paused=await this.memorySourceRevokedIds(ids);
+          const visible=workbench?new Set(await this.visibleWorkbenchMemories(
+            group.flatMap(item=>cards.get(item.id)??[]),dependencies,args,exposure)):undefined;
+          for(const memory of group){
+            index++;
+            const card=cards.get(memory.id);
+            if(!card)continue;
+            const allowed=visible?.has(card)??await this.memoryPageCardVisible(card,dependencies.get(card.id),args,exposure,batch);
+            if(!allowed)continue;
+            items.push(args.level==='detail'?card:memory);
+            if(items.length===limit){
+              const more=index<page.items.length||page.nextCursor!==null;
+              return {items,nextCursor:more?await this.memories.cursorFor(memory.id,args.order):null};
+            }
           }
         }
         cursor=page.nextCursor??undefined;

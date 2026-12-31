@@ -295,6 +295,11 @@ export class MaterialStore {
     const pending=material.coverage.state==='pending'&&material.coverage.reason==='source_evidence_changed';
     await this.requireReadable(material,pending);
   }
+  async assertMetadataDeliveries(materials:readonly MaterialRecord[]){
+    const readable=await this.readableRefs(materials);
+    // Preserve the pending-manifest exception and the original 404/409 errors.
+    for(const material of materials)if(!readable.has(material.ref))await this.assertMetadataDelivery(material);
+  }
   async assertDelivery(material:MaterialRecord){
     await this.requireReadable(material);
   }
@@ -1044,9 +1049,15 @@ export class MaterialStore {
    * declarations or import statements decrypted for model context. */
   async authorizationMetadataFor(ids:readonly string[]){
     return this.withReadMetadata(async()=>{
-      const refs=[...new Set(ids)];
-      await this.readMetadata(refs.map(ref=>parseMaterialRef(ref)),false);
-      return new Map(await asyncMap(refs,async ref=>[ref,await this.authorizationMetadata(ref)] as const));
+      const refs=[...new Set(ids)],requests=refs.map(ref=>parseMaterialRef(ref));
+      await this.readMetadata(requests,false);
+      // A missing current head is a common result for raw captures. A missing
+      // pinned version alone says nothing about the current head.
+      return new Map(await asyncMap(refs,async (ref,i)=>{
+        const {id,revision}=requests[i];
+        const missing=!revision&&!this.readScope!.heads.has(id);
+        return [ref,missing?undefined:await this.authorizationMetadata(ref)] as const;
+      }));
     });
   }
   async authorizationMetadata(ref:string):Promise<MaterialRecord|undefined> {

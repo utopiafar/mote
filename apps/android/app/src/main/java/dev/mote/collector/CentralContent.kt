@@ -191,7 +191,10 @@ internal class CentralContent(
     @Volatile private var foregroundRevision = 0L
     // This is a UI routing stamp. Authorization always reads the current session in background work.
     private var accessGeneration = -1L
-    private var connectionStamp: String? = null
+    internal var connectionStamp: String? = null
+        private set
+    private var stopObservingConnection: (() -> Unit)? = null
+    private var chatCaptureConnection: String? = state?.getString("chatCaptureConnection")
     private var accessExpiresAt = 0L
     private var accessReady = false
     private data class ReaderReturn(val origin: String, val generation: Long, val revision: Long, val conversationId: String, val scroll: Int)
@@ -225,6 +228,7 @@ internal class CentralContent(
     private var downloadOrigin: String? = null
     private var downloadGeneration = -1L
     internal var assistantUpdates: ((ProjectionUpdate) -> Unit)? = null
+    internal var pruneAssistantSnapshot: (() -> Unit)? = null
     private val updates = ForegroundEvents(::onProjection)
     internal val eventsOnline get() = updates.online
     private val refreshProjection = object : Runnable {
@@ -391,6 +395,7 @@ internal class CentralContent(
     }
 
     private fun dropPrivateContent() {
+        retireChatReceipts()
         updates.close()
         handler.removeCallbacks(refreshProjection)
         revision++
@@ -408,20 +413,57 @@ internal class CentralContent(
         pendingReaderReturn = null
     }
 
+    private fun retireChatReceipts() {
+        // Settings retires the old stamp on a connection change. A scope
+        // refusal or an expired login can leave that stamp unchanged.
+        val stamp = connectionStamp ?: return
+        if (page == "ask" && client != null && stamp == Settings(this).connectionGeneration())
+            NativeAskPlugin.retireCaptures(this, stamp)
+    }
+
+    private val withdrawHome: (String) -> Unit = { connection ->
+        if (page == "ask" && client != null && connectionStamp == connection) {
+            chatCaptureConnection = null
+            revision++
+            pending.clear()
+            cancelRefresh()
+            handler.removeCallbacks(refreshRun)
+            screens?.close()
+            // A scope refusal withdraws the view but can leave the login intact.
+            screens?.clearPrivateState(clearDraftImages = connection != Settings(this).connectionGeneration())
+            composer.removeAllViews()
+            composer.visibility = View.GONE
+            button(MoteI18n.text("刷新")) { retryAsk() }
+        }
+    }
+
     fun resume() {
         if (resumed) return
+        if (stopObservingConnection == null) {
+            NativeAskPlugin.observeHome(withdrawHome)
+            stopObservingConnection = Settings(this).observeConnection {
+                handler.post {
+                    if (stopObservingConnection != null && client != null && connectionStamp != Settings(this).connectionGeneration()) {
+                        dropPrivateContent()
+                        if (resumed) recheckAccess()
+                    }
+                }
+            }
+        }
         // Never paint the previous connection for even one frame while resolve() runs.
         if (client != null && (connectionStamp != Settings(this).connectionGeneration() ||
                 accessExpiresAt > 0 && System.currentTimeMillis() >= accessExpiresAt)) {
-            AssistantPlugin.observeAccess(this, null)
+            AssistantPlugin.observeAccess(this, runCatching { CentralAccess.resolve(this) }.getOrNull())
             dropPrivateContent()
         }
+        pruneAssistantSnapshot?.invoke()
+        screens?.pruneChatReceipts()
         resumed = true
         foregroundRevision++
         handler.removeCallbacks(refreshLogin)
         handler.postDelayed(refreshLogin, 1000)
         val mounted = accessGeneration >= 0 && client != null && body.childCount > 0 &&
-            placeholder == null && pluginView?.disposed != true
+            placeholder == null && pluginView?.disposed != true && screens?.loadingHome != true
         if (mounted) {
             checkAccess(returning = true)
         } else {
@@ -483,9 +525,15 @@ internal class CentralContent(
 
     private fun applyAccess(selected: CentralAccess.Selection) {
         if (selected.generation < accessGeneration) return
+        val stamp = Settings(this).connectionGeneration()
+        if (selected.generation != session.generation) {
+            recheckAccess()
+            return
+        }
+        if (client != null && (selected.client == null || selected.generation != accessGeneration)) retireChatReceipts()
         if (resumed) updates.observe(selected)
         AssistantPlugin.observeAccess(this, selected)
-        connectionStamp = Settings(this).connectionGeneration()
+        connectionStamp = stamp
         val web = webAccess(selected)
         accessExpiresAt = web.expiresAt
         advancedWeb.observe(web)
@@ -531,7 +579,7 @@ internal class CentralContent(
                 showUnauthenticatedPage()
             }
         }
-        else if (changed || authenticated || sessionChanged || requestedWork || pluginView?.disposed == true || body.childCount == 0 || (page == "ask" && activity.intent.hasExtra("conversationId"))) navigate(page) else if (page == "ask") scheduleAskPoll() else if (page == "activity") scheduleActivityPoll()
+        else if (changed || authenticated || sessionChanged || requestedWork || pluginView?.disposed == true || body.childCount == 0 || (page == "ask" && (screens?.loadingHome == true || activity.intent.hasExtra("conversationId")))) navigate(page) else if (page == "ask") scheduleAskPoll() else if (page == "activity") scheduleActivityPoll()
         linkNotice?.let { message -> linkNotice = null; notice(message) }
     }
     private fun deliverPendingResult() {
@@ -562,6 +610,9 @@ internal class CentralContent(
     }
 
     fun close() {
+        NativeAskPlugin.removeHome(withdrawHome)
+        stopObservingConnection?.invoke()
+        stopObservingConnection = null
         cancelAdvancedWeb()
         pause()
         disposePluginView()
@@ -570,6 +621,7 @@ internal class CentralContent(
         readerImages.shutdown()
     }
     fun saveState(state: Bundle) {
+        state.putString("chatCaptureConnection", chatCaptureConnection)
         if (page == "ask" && client == null) {
             composer.findViewWithTag<EditText>("ask-input")?.let { field ->
                 state.putString("localChatDraft", field.text.toString())
@@ -1064,6 +1116,10 @@ internal class CentralContent(
     }
     internal fun enterDetail() { handler.removeCallbacks(refreshProjection); cancelRefresh(); cancelAdvancedWeb(); clearAssistantTabAction(); backButton.visibility = View.VISIBLE; revision++; pending.clear(); workPolling.stop(); handler.removeCallbacks(refreshRun); composer.removeAllViews(); composer.visibility = View.GONE }
     internal fun requestFailure(error: Throwable, generation: Long = accessGeneration) {
+        if (page == "ask" && error is CentralFailure && error.status in setOf(401, 403) && generation == accessGeneration) {
+            retireChatReceipts()
+            connectionStamp?.let(NativeAskPlugin::withdrawHome)
+        }
         val offline = page == "ask" && networkFailure(error)
         // The composer's own notice already says what happened; a raw transport
         // message from the platform is not an authored interface string.
@@ -1141,7 +1197,21 @@ internal class CentralContent(
             placeholder = null
             line?.let(busyLine::removeView)
             inputs.forEach { it.isEnabled = true }
+            // Pausing invalidates a successful paint, but it cannot undo a refusal.
+            val refusal = result.exceptionOrNull() as? CentralFailure
+            if (page == "ask" && authenticated && version == revision && generation == accessGeneration &&
+                foreground != foregroundRevision && refusal?.status in setOf(401, 403)) {
+                retireChatReceipts()
+                connectionStamp?.let(NativeAskPlugin::withdrawHome)
+            }
             if (version == revision && foreground == foregroundRevision && resumed && !isDestroyed && !isFinishing) {
+                // A Settings commit can land after the worker's final check but before delivery.
+                if (authenticated && !allowSessionChange && (connectionStamp != Settings(this).connectionGeneration() ||
+                        accessExpiresAt > 0 && System.currentTimeMillis() >= accessExpiresAt)) {
+                    dropPrivateContent()
+                    applyAccess(CentralAccess.resolve(this))
+                    return@start
+                }
                 result.onSuccess { completed ->
                     if (completed.generation >= accessGeneration) {
                         notice(""); runCatching { done(completed.value); MoteUi.styleSelects(body) }.onFailure { error -> notice(error.message ?: MoteI18n.text("操作失败")) }
@@ -1170,6 +1240,7 @@ internal class CentralContent(
             pickAttachment(chat = true)
             return
         }
+        chatCaptureConnection = connectionStamp
         val editor = entry.editor(activity)
         if (editor != null) activity.startActivityForResult(editor, CapturePlugin.CHAT_CAPTURE_RESULT)
         else activity.startActivityForResult(CapturePlugin.chatDocument(entry), CapturePlugin.CHAT_DOCUMENT_RESULT)
@@ -1226,11 +1297,14 @@ internal class CentralContent(
         }
         if (request == CapturePlugin.CHAT_CAPTURE_RESULT) {
             val id = data.getStringExtra("recordId")?.let(MoteLink::uuidId) ?: return
+            val stamp = chatCaptureConnection ?: return
+            if (stamp != connectionStamp || client == null) return
             work("", {
                 val record = recordDraftStore().record(id) ?: return@work false
-                NativeAskPlugin.localChat(this).rememberCapture(id, record.getString("server"), System.currentTimeMillis())
+                if (stamp != Settings(this).connectionGeneration() || record.getString("server") != server) return@work false
+                NativeAskPlugin.localChat(this).rememberCapture(id, record.getString("server"), System.currentTimeMillis(), stamp)
                 true
-            }, allowSessionChange = true) { saved ->
+            }) { saved ->
                 if (saved && page == "ask" && client != null) screens?.refreshChatCaptures()
             }
             return

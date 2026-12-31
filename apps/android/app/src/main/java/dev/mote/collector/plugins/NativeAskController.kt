@@ -40,9 +40,16 @@ internal class NativeAskDraftStorage(private val store: CentralStateFile) {
  * Once bound, it keeps the same origin and request ID through admission retries. */
 internal class NativeAskLocalChat(
     private val store: CentralStateFile,
+    private val connection: () -> String = { "" },
     private val newId: () -> String = { UUID.randomUUID().toString() },
 ) {
-    data class Message(val id: String, val text: String, val rejected: Boolean)
+    data class Message(val id: String, val text: String, val rejected: Boolean, val conversationId: String? = null) {
+        // Only an explicit send which has never entered admission can start automatically.
+        val awaitingFirstSend get() = conversationId == null && !rejected
+    }
+
+    private fun message(row: JSONObject) = Message(row.getString("id"), row.getString("question"),
+        row.optBoolean("rejected"), row.optString("conversationId").takeIf(String::isNotBlank))
 
     fun save(origin: String, text: String) = CentralDraftWrites.barrier {
         val question = text.trim()
@@ -53,26 +60,40 @@ internal class NativeAskLocalChat(
         store.write(state.put("messages", messages))
     }
 
-    fun first(origin: String, conversationId: String): Message? = CentralDraftWrites.barrier {
+    /** Pin all sends made before setup to the first configured Central, even
+     * when that address is still waiting for authorization. Never rebind them. */
+    fun bindOrigin(origin: String) = CentralDraftWrites.barrier {
+        require(origin.isNotBlank())
+        val state = store.read()
+        if (bindUnassigned(rows(state, "messages"), origin)) store.write(state)
+    }
+
+    private fun bindUnassigned(messages: List<JSONObject>, origin: String): Boolean {
+        val unassigned = messages.filter { it.optString("origin").isBlank() }
+        unassigned.forEach { it.put("origin", origin) }
+        return unassigned.isNotEmpty()
+    }
+
+    fun peek(origin: String, conversationId: String): Message? = CentralDraftWrites.barrier {
+        rows(store.read(), "messages").firstOrNull { it.optString("origin") == origin }
+            ?.let(::message)?.takeIf { it.conversationId == null || it.conversationId == conversationId }
+    }
+
+    /** Compare the preview and bind the head in one serialized write. A second
+     * window holding the same unbound preview cannot start another POST. */
+    fun first(origin: String, conversationId: String, expected: Message? = null): Message? = CentralDraftWrites.barrier {
         require(origin.isNotBlank() && conversationId.isNotBlank())
         val state = store.read()
         val messages = rows(state, "messages")
-        var changed = false
-        for (message in messages) {
-            if (message.optString("origin").isBlank()) {
-                message.put("origin", origin)
-                changed = true
-            }
-        }
+        var changed = bindUnassigned(messages, origin)
         val first = messages.firstOrNull { it.optString("origin") == origin }
+        if (expected != null && first?.let(::message) != expected) return@barrier null
         if (first != null && !first.has("conversationId")) {
             first.put("conversationId", conversationId)
             changed = true
         }
         if (changed) store.write(state)
-        first?.takeIf { it.optString("conversationId") == conversationId }?.let {
-            Message(it.getString("id"), it.getString("question"), it.optBoolean("rejected"))
-        }
+        first?.takeIf { it.optString("conversationId") == conversationId }?.let(::message)
     }
 
     fun settle(origin: String, requestId: String, rejected: Boolean = false) = CentralDraftWrites.barrier {
@@ -85,20 +106,38 @@ internal class NativeAskLocalChat(
         store.write(state)
     }
 
-    fun rememberCapture(id: String, origin: String, at: Long) = CentralDraftWrites.barrier {
+    fun rememberCapture(id: String, origin: String, at: Long, generation: String = connection()) = CentralDraftWrites.barrier {
         require(UUID.fromString(id).toString() == id)
+        if (generation != connection()) return@barrier
         val state = store.read()
-        val captures = state.optJSONArray("captures") ?: JSONArray()
-        if (rows(state, "captures").none { it.optString("id") == id }) {
-            captures.put(JSONObject().put("id", id).put("origin", origin).put("at", at))
-            store.write(state.put("captures", captures))
-        }
+        val now = System.currentTimeMillis()
+        if (now - at !in 0L until RECEIPT_LIFETIME) return@barrier
+        val captures = recent(state, origin, generation, now)
+        if (captures.any { it.optString("id") == id }) return@barrier
+        val entry = JSONObject().put("id", id).put("origin", origin).put("at", at).put("generation", generation)
+        store.write(state.put("captures", JSONArray((captures + entry).sortedBy { it.getLong("at") }.takeLast(20))))
     }
 
-    fun captures(origin: String): List<Pair<String, Long>> = CentralDraftWrites.barrier {
-        rows(store.read(), "captures").filter { it.optString("origin").let { saved -> saved.isBlank() || saved == origin } }
-            .takeLast(20).map { it.getString("id") to it.getLong("at") }
+    fun captures(origin: String, generation: String = connection()): List<Pair<String, Long>> = CentralDraftWrites.barrier {
+        recent(store.read(), origin, generation, System.currentTimeMillis()).takeLast(20)
+            .map { it.getString("id") to it.getLong("at") }
     }
+
+    private fun recent(state: JSONObject, origin: String, generation: String, now: Long) =
+        rows(state, "captures").filter {
+            it.optString("origin") == origin && it.optString("generation") == generation &&
+                now - it.optLong("at") in 0L until RECEIPT_LIFETIME
+        }
+
+    /** Retire only this display index. Originals, drafts and unconfirmed requests have separate lifetimes. */
+    fun forgetCapturesDirect(generation: String) {
+        val state = store.read()
+        val entries = rows(state, "captures")
+        val keep = entries.filterNot { it.optString("generation") == generation }
+        if (entries.size != keep.size) store.write(state.put("captures", JSONArray(keep)))
+    }
+
+    companion object { const val RECEIPT_LIFETIME = 86_400_000L }
 
     private fun rows(state: JSONObject, key: String): List<JSONObject> =
         state.optJSONArray(key)?.let { array -> (0 until array.length()).map(array::getJSONObject) }.orEmpty()
@@ -171,7 +210,7 @@ internal class NativeAskController(
         listOf(
             "runId", "runStatus", "messageId", "activeRequest", "failureDetails", "evidenceIds", "anchorEvidenceIds",
             "anchorMaterialRef", "scopeDirty", "scopeLabel", "imageUploads", "supplementTask", "recoveringAcceptedMessage", "scroll",
-            "freshContext",
+            "freshContext", "homeConnection",
         ).forEach(state::remove)
     }
 
@@ -304,6 +343,7 @@ internal class NativeAskController(
 
     fun admitLocal(main: String, message: NativeAskLocalChat.Message, timeZone: String): Boolean {
         if (busy() || state.optString("conversationId") != main) return false
+        if (message.conversationId != null && message.conversationId != main) return false
         // This was sent from an unscoped composer before the main thread was available.
         state.put("pending", messageBody(main, message.id, message.text, timeZone))
         state.put("localRequestId", message.id)

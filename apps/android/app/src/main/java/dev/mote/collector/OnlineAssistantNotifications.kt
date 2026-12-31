@@ -49,11 +49,14 @@ internal class OnlineAssistantNotifications(context: Context, private val enable
             .putString("eligibleAt", cursor.eligibleAt).putLong("shownAt", cursor.shownAt).commit()) },
         post = { event ->
             check(!closed && visible && enabled())
+            val stamp = Settings(app).connectionGeneration()
             val selected = CentralAccess.resolve(app)
             check(selected.client != null && connection == (selected.server to selected.generation))
             val open = PendingIntent.getActivity(app, ID, Intent(app, AssistantInboxActivity::class.java)
-                .setIdentifier(selected.server + "/" + event.id + "/" + event.eligibleAt)
+                .setIdentifier(selected.server + "/" + event.id + "/" + event.eligibleAt + "/" + event.revision)
                 .putExtra("origin", selected.server).putExtra("cardId", event.id)
+                .putExtra("cardRevision", event.revision)
+                .putExtra("connectionGeneration", stamp)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             // System history can outlive this process. Never place a derived

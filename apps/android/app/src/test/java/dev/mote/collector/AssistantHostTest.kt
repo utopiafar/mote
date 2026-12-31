@@ -355,8 +355,8 @@ class AssistantHostTest {
 
         val life = open(AssistantPlugin.IDEAS_ROUTE)
         val lifeTask = "ideas-started:${taskIds.getValue(f.life)}"
-        await("The accepted life card remains reachable from a fresh production entry") { tagged(life, lifeTask) != null }
-        tagged(life, lifeTask)!!.performClick()
+        await("The life task is clickable after Ideas revalidation") { tagged(life, lifeTask)?.let { it.isEnabled && it.isClickable && it.hasOnClickListeners() } == true }
+        assertTrue("The life task click was handled", requireNotNull(tagged(life, lifeTask)).performClick())
         await("The life task loads its own questions") { all(life).any { it is AssistantTaskView } && contains(life, "Generated missing choice") }
         questionBacklink(life, "assistant.task:${taskIds.getValue(f.life)}", "Which generated life option should continue?")
     }

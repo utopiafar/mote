@@ -446,8 +446,35 @@ export class FileStore {
     const parent=await this.fileForRead(id);
     if(!parent)return;
     if(id!==parent&&!(await this.currentEvidenceIds([id],allowPaused)).has(id)&&!await this.store.isCurrentEvidence(id))return;
-    return (await this.store.db.get<{id:string}>(`SELECT i.id FROM items i WHERE i.id=$1 AND i.deleted_at IS NULL AND NOT i.privacy_excluded
-      AND ${readableFileSql('i.id',allowPaused)} AND ${availableFileAttachmentSql(this.store.db,'i.id')}`,[parent]))?.id;
+    if((await this.readableParents([parent],allowPaused)).has(parent))return parent;
+  }
+  private async readableParents(ids:readonly string[],allowPaused:boolean){
+    const rows=await this.store.db.all<{id:string}>(`SELECT i.id FROM items i WHERE i.id=ANY($1) AND i.deleted_at IS NULL AND NOT i.privacy_excluded
+      AND ${readableFileSql('i.id',allowPaused)} AND ${availableFileAttachmentSql(this.store.db,'i.id')}`,[ids]);
+    return new Set(rows.map(row=>row.id));
+  }
+  /** Same precedence as fileForRead. Absent keys are not files. An undefined
+   * value means the file exists but this particular evidence ID cannot read it. */
+  async fileAccessForEvidence(ids:readonly string[]){
+    const access=new Map<string,string|undefined>();
+    if(!ids.length)return access;
+    const parents=await this.store.db.all<{id:string;parent:string|null}>(`SELECT w.id,coalesce(
+      (SELECT id FROM files WHERE id=w.id),
+      (SELECT c.item_id FROM item_chunks c JOIN files f ON f.id=c.item_id WHERE c.id=w.id),
+      (SELECT f.id FROM evidence_links l JOIN files f ON f.id=l.owner_id
+        WHERE l.owner_type='file' AND l.target_type='item' AND l.target_id=w.id AND l.role='file_evidence' LIMIT 1)
+      ) AS parent FROM unnest($1::text[]) w(id)`,[ids]);
+    const rows=parents.filter((row):row is {id:string;parent:string}=>row.parent!==null);
+    if(!rows.length)return access;
+    const indirect=rows.filter(row=>row.id!==row.parent).map(row=>row.id);
+    const chunks=indirect.length?await this.currentEvidenceIds(indirect):undefined;
+    const captures=await this.store.currentEvidenceIds(indirect.filter(id=>!chunks?.has(id)));
+    const readable=await this.readableParents([...new Set(rows.map(row=>row.parent))],false);
+    for(const {id,parent} of rows){
+      const current=id===parent||chunks?.has(id)||captures.has(id);
+      access.set(id,current&&readable.has(parent)?parent:undefined);
+    }
+    return access;
   }
   async readableHistoricalFile(id:string){
     return !!await this.store.db.get(`SELECT 1 FROM files f JOIN items i ON i.id=f.id
@@ -624,6 +651,17 @@ export class FileStore {
     const page=rows.slice(0,limit),last=page.at(-1);
     return {page,nextCursor:rows.length>limit&&last?
       Buffer.from(JSON.stringify({signature,at:last.at,id:last.id})).toString('base64url'):null};
+  }
+  /** Ordered candidates for callers that check evidence access before opening a FileView. */
+  async listCandidateIds(args:Range){
+    const {page}=await this.filePage(args);
+    if(!page.length)return [];
+    const ids=page.map(row=>row.id);
+    // Like list(), skip missing versions within the original page and recheck current captures.
+    const versions=await this.store.db.all<{id:string}>(`SELECT item_id AS id FROM file_control_state
+      WHERE kind='file_version' AND item_id=ANY($1) AND id='fv:'||item_id`,[ids]);
+    const current=await this.store.currentEvidenceIds(versions.map(row=>row.id));
+    return ids.filter(id=>current.has(id));
   }
   async list(args:Range&{query?:string;mimePrefix?:string}={}){
     const {page,nextCursor}=await this.filePage(args),items=[];

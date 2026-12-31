@@ -206,16 +206,77 @@ internal class AssistantOwner internal constructor(
     }
 }
 
+/** Read time is never renewed by rendering, pagination or a failed refresh. */
+internal class AssistantReadTime {
+    val elapsed = SystemClock.elapsedRealtime()
+    private val wall = System.currentTimeMillis()
+    val zone = ZoneId.systemDefault()
+    private val midnight = Instant.ofEpochMilli(wall).atZone(zone).toLocalDate()
+        .plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+    fun remaining(): Long {
+        val age = SystemClock.elapsedRealtime() - elapsed
+        val now = System.currentTimeMillis()
+        if (age < 0 || now < wall || zone != ZoneId.systemDefault()) return 0
+        return minOf(86_400_000L - age, midnight - now)
+    }
+}
+
 /** At most one typed snapshot per tab. Never retains an Activity, client or View. */
 internal class AssistantSnapshots(val origin: String, val generation: Long) {
-    data class Feed(val query: AssistantFeedQuery, val grouped: Boolean, val data: AssistantFeedData)
-    data class Ideas(val filter: IdeasFilter, val search: String, val data: AssistantIdeasData, val calendar: List<CalendarNeedRow>)
-    data class Goals(val grouping: GoalGrouping, val data: GoalsSnapshot, val matters: Map<String, GoalMatterSummary>, val routines: List<AssistantRoutine>)
+    data class Feed(val query: AssistantFeedQuery, val grouped: Boolean, val data: AssistantFeedData, val time: AssistantReadTime)
+    data class Ideas(val filter: IdeasFilter, val search: String, val data: AssistantIdeasData, val calendar: List<CalendarNeedRow>, val time: AssistantReadTime)
+    data class Goals(val grouping: GoalGrouping, val titles: List<String>, val time: AssistantReadTime)
     var feed: Feed? = null
+        get() {
+            if (field?.time?.remaining()?.let { it <= 0 } == true) field = null
+            return field
+        }
     var ideas: Ideas? = null
+        get() {
+            if (field?.time?.remaining()?.let { it <= 0 } == true) field = null
+            return field
+        }
     var goals: Goals? = null
+        get() {
+            if (field?.time?.remaining()?.let { it <= 0 } == true) field = null
+            return field
+        }
 
-    fun clear() { feed = null; ideas = null; goals = null }
+    // Order shared summaries on the UI thread. Each visible window still renders
+    // its own result, and an abandoned read never supersedes a successful one.
+    private var sequence = 0L
+    private val published = mutableMapOf<String, Long>()
+    fun nextOrder() = ++sequence
+
+    fun publish(route: String, order: Long, save: () -> Unit) {
+        if (order < (published[route] ?: 0L)) return
+        published[route] = order
+        save()
+    }
+
+    fun discard(route: String, order: Long = nextOrder()) = publish(route, order) {
+        when (route) {
+            AssistantPlugin.FEED_ROUTE -> feed = null
+            AssistantPlugin.IDEAS_ROUTE -> ideas = null
+            AssistantPlugin.GOALS_ROUTE -> goals = null
+        }
+    }
+
+    // All mounted windows share the same authorization boundary, even if the
+    // credential itself survives a scope denial. Listeners run on the UI thread.
+    @Volatile var epoch = 0L
+        private set
+    private val listeners = java.util.WeakHashMap<(CentralFailure) -> Unit, Unit>()
+    fun observe(listener: (CentralFailure) -> Unit) { listeners[listener] = Unit }
+    fun remove(listener: (CentralFailure) -> Unit) { listeners.remove(listener) }
+
+    fun clear(denied: CentralFailure? = null) {
+        epoch++
+        feed = null
+        ideas = null
+        goals = null
+        if (denied != null) listeners.keys.toList().forEach { it(denied) }
+    }
 }
 
 internal enum class FeedWindow(val wire: String, val label: String) {
@@ -244,6 +305,7 @@ internal data class AssistantFeedRow(
     val sourceApp: String? = null,
     val matterId: String? = null,
     val headline: String? = title,
+    val preview: String? = summary,
 ) {
     val stale get() = title == null
     val discovery get() = kind == "discovery"
@@ -271,6 +333,7 @@ internal data class AssistantFeedRow(
                 at, AssistantProof.cardEvidence(row).firstOrNull()?.ref,
                 AssistantJson.nullable(row, "readAt"),
                 subject = subject,
+                preview = gist ?: title.takeIf { heading != it },
                 hasActivity = activity != null,
                 track = if (row.opt("track") == "browsing") "browsing" else "main",
                 sourceApp = (row.opt("sourceApp") as? String)?.trim()?.takeIf(String::isNotEmpty),
@@ -587,8 +650,8 @@ private fun withdrawn(error: Throwable?) = (error as? CentralFailure)?.status in
 internal fun assistantTabStatus(empty: AssistantTabStatus, loaded: Boolean, rowCount: Int, error: Throwable? = null): AssistantTabStatus? =
     when {
         withdrawn(error) -> AssistantTabStatus.STALE
-        error != null && rowCount > 0 -> AssistantTabStatus.PARTIAL
         error is IOException -> AssistantTabStatus.OFFLINE
+        error != null && rowCount > 0 -> AssistantTabStatus.PARTIAL
         error != null -> AssistantTabStatus.FAILED
         !loaded -> AssistantTabStatus.LOADING
         rowCount == 0 -> empty
@@ -609,11 +672,24 @@ private abstract class AssistantRoutePage(
     protected val cache = owner.snapshots(ui.server, ui.currentAccessGeneration)
     protected var routeVersion = ui.navigationRevision
     @Volatile private var disposed = false
-    private var loadedAt: Long? = null
+    protected var loadedAt: AssistantReadTime? = null
+        private set
+    private val expiryHandler = Handler(Looper.getMainLooper())
+    private val expire = Runnable {
+        if (expireIfNeeded() && valid()) invalidate()
+    }
     private var dirty = false
+    private val revoked: (CentralFailure) -> Unit = {
+        loadedAt = null
+        dirty = false
+        expiryHandler.removeCallbacks(expire)
+        discardSnapshot(it)
+    }
     private var refreshDone: (() -> Unit)? = null
     protected abstract val hasSnapshot: Boolean
     protected abstract fun reload()
+    protected abstract fun discardSnapshot(denied: CentralFailure?)
+    protected abstract fun showSummary()
 
     protected fun valid(): Boolean = ui.isRouteActive(routeVersion) && !disposed && owner.active &&
         runCatching { CentralAccess.resolve(ui) }.getOrNull()?.let {
@@ -621,6 +697,13 @@ private abstract class AssistantRoutePage(
         } == true
 
     init {
+        cache.observe(revoked)
+        ui.pruneAssistantSnapshot = {
+            if (!expireIfNeeded() && loadedAt?.let { SystemClock.elapsedRealtime() - it.elapsed >= 30_000L } == true) {
+                dirty = true
+                showSummary()
+            }
+        }
         ui.assistantUpdates = { update ->
             val affected = when (routeId) {
                 AssistantPlugin.FEED_ROUTE -> update.affects("assistant", "assistant-followup")
@@ -631,7 +714,19 @@ private abstract class AssistantRoutePage(
         }
     }
 
-    protected fun loaded() { loadedAt = SystemClock.elapsedRealtime() }
+    protected fun loaded(time: AssistantReadTime = AssistantReadTime()) {
+        loadedAt = time
+        expiryHandler.removeCallbacks(expire)
+        expiryHandler.postDelayed(expire, time.remaining().coerceAtLeast(0))
+    }
+
+    protected fun expireIfNeeded(): Boolean {
+        val time = loadedAt ?: return false
+        if (time.remaining() > 0) return false
+        loadedAt = null
+        discardSnapshot(null)
+        return true
+    }
 
     protected fun invalidate() {
         dirty = true
@@ -650,8 +745,9 @@ private abstract class AssistantRoutePage(
     override fun onResume() {
         // Nearby tab switches keep their warm rows. A paused application,
         // changed revision or stale offline snapshot needs a fresh read.
+        expireIfNeeded()
         val last = loadedAt
-        if (!hasSnapshot || dirty || last == null || !ui.eventsOnline && SystemClock.elapsedRealtime() - last >= 30_000L) invalidate()
+        if (!hasSnapshot || dirty || last == null || !ui.eventsOnline && SystemClock.elapsedRealtime() - last.elapsed >= 30_000L) invalidate()
     }
 
     override fun onRefresh(onDone: () -> Unit) {
@@ -673,14 +769,22 @@ private abstract class AssistantRoutePage(
         task = UiTask(activity)
     }
 
-    protected fun <T> work(read: () -> T, result: (Result<T>) -> Unit) {
+    protected fun <T> work(read: () -> T, result: (Result<T>, Long) -> Unit) {
         if (!valid() || task.busy) return
         val requestVisit = ui.readVisit()
-        task.start("", {}, { check(requestVisit() && valid()); read() }) { outcome ->
-            if (requestVisit() && valid()) {
-                if (withdrawn(outcome.exceptionOrNull())) cache.clear()
-                result(outcome)
-            } else if (requestVisit()) {
+        val epoch = cache.epoch
+        val order = cache.nextOrder()
+        task.start("", {}, { check(requestVisit() && valid() && cache.epoch == epoch); read() }) { outcome ->
+            val failure = outcome.exceptionOrNull() as? CentralFailure
+            if (epoch == cache.epoch && failure != null && failure.status in setOf(401, 403)) {
+                cache.clear(failure)
+                if (requestVisit() && !valid()) ui.recheckAccess()
+            } else if (epoch == cache.epoch && requestVisit() && valid()) {
+                // A missing item or a revision conflict invalidates that page,
+                // without revoking unrelated commands in the same session.
+                if (withdrawn(failure)) cache.discard(routeId, order)
+                result(outcome, order)
+            } else if (requestVisit() && !valid()) {
                 ui.recheckAccess()
             }
             if (dirty && !task.busy && valid()) invalidate()
@@ -690,6 +794,9 @@ private abstract class AssistantRoutePage(
 
     override fun dispose() {
         disposed = true
+        expiryHandler.removeCallbacks(expire)
+        cache.remove(revoked)
+        ui.pruneAssistantSnapshot = null
         ui.assistantUpdates = null
         refreshDone?.invoke()
         refreshDone = null
@@ -840,12 +947,16 @@ private abstract class AssistantTabPage(
         rows.addView(row, LinearLayout.LayoutParams(-1, -2))
     }
 
+    protected fun dismissControls() {
+        menu?.dismiss()
+        dialog?.dismiss()
+    }
+
     override fun dispose() {
         super.dispose()
         ui.assistantRevisionChanged = null
         ui.clearAssistantTabAction()
-        menu?.dismiss()
-        dialog?.dismiss()
+        dismissControls()
         (root.parent as? ViewGroup)?.removeView(root)
     }
 }
@@ -856,7 +967,8 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
     private var query = AssistantFeedQuery()
     private val expansion = mutableMapOf<LocalDate, Boolean>()
     private var snapshot: AssistantFeedData? = null
-    override val hasSnapshot get() = snapshot != null
+    private var readOnly = true
+    override val hasSnapshot get() = snapshot != null && !readOnly
     private var error: Throwable? = null
     private var grouped = false
     private var initialWindow = true
@@ -868,7 +980,6 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
     private val followupBanner = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL }
     private val pollHandler = Handler(Looper.getMainLooper())
     private val pollTick = Runnable { if (!ui.eventsOnline && valid() && activeActivityId == null && !task.busy) refresh() }
-    private val midnight = Runnable { if (valid()) invalidate() }
 
     init {
         root.addView(followupBanner, 1)
@@ -878,6 +989,7 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
             query = it.query
             grouped = it.grouped
             snapshot = it.data
+            loaded(it.time)
             initialWindow = false
             render()
         }
@@ -886,10 +998,57 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
 
     override fun reload() { activeActivityId?.let { loadActivity(it) } ?: refresh() }
 
+    override fun discardSnapshot(denied: CentralFailure?) {
+        dismissControls()
+        readOnly = true
+        snapshot = null
+        activityCard = null
+        activityHistory = null
+        retryingFollowup = false
+        activityError = denied
+        error = denied
+        expansion.clear()
+        pollHandler.removeCallbacks(pollTick)
+        render()
+    }
+
+    override fun showSummary() {
+        dismissControls()
+        readOnly = true
+        snapshot = cache.feed?.takeIf { it.query == query }?.let {
+            loaded(it.time)
+            it.data
+        }
+        activityCard = null
+        activityHistory = null
+        render()
+    }
+
+    private fun AssistantFeedRow.summaryRow() = copy(
+        title = title?.take(160), summary = preview?.take(160), preview = null, evidenceRef = null,
+        matterId = null, hasActivity = false, subject = subject?.take(160), headline = headline?.take(160),
+    )
+
+    // Keep only the first page's display fields. Search, older history, evidence
+    // navigation, cursors and write controls always need a successful live read.
+    private fun remember(page: AssistantFeedData, time: AssistantReadTime) {
+        if (query.search.isNotBlank() || query.window == FeedWindow.EARLIER) {
+            cache.feed = null
+            return
+        }
+        val summaries = page.items.take(30).map { it.summaryRow() }
+        cache.feed = AssistantSnapshots.Feed(query, grouped,
+            page.copy(items = summaries, categories = page.categories.take(30), nextCursor = null, followupStatus = null), time)
+    }
+
+    private fun failedRead(failure: Throwable) {
+        error = failure
+        showSummary()
+    }
+
     override fun onPause() {
         super.onPause()
         pollHandler.removeCallbacks(pollTick)
-        pollHandler.removeCallbacks(midnight)
         retryingFollowup = false
     }
 
@@ -905,56 +1064,56 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
 
     private fun scheduleFollowupPoll(active: Boolean) {
         pollHandler.removeCallbacks(pollTick)
-        pollHandler.removeCallbacks(midnight)
         if (!valid() || activeActivityId != null) return
-        val zone = java.time.ZoneId.systemDefault()
-        val nextDay = java.time.LocalDate.now(zone).plusDays(1).atStartOfDay(zone).toInstant()
-        pollHandler.postDelayed(midnight, (nextDay.toEpochMilli() - System.currentTimeMillis()).coerceAtLeast(1L))
         if (!ui.eventsOnline) pollHandler.postDelayed(pollTick, if (active) 5000L else 30_000L)
     }
 
     private fun refresh(more: Boolean = false) {
         if (!valid() || task.busy || activeActivityId != null) return
+        expireIfNeeded()
+        if (more && readOnly) return
         val previous = snapshot
         val cursor = if (more) previous?.nextCursor ?: return else null
         val selected = query
-        error = null
+        val requested = AssistantReadTime()
         if (previous == null) render()
         work({
-            val received = feed.read(selected, cursor)
+            val received = feed.read(selected, cursor, requested.zone)
             when {
                 cursor == null -> received
-                previous?.revision != received.revision -> feed.read(selected)
+                previous == null || previous.revision != received.revision -> feed.read(selected, zone = requested.zone)
                 else -> previous.append(received)
             }
-        }) { result ->
+        }) { result, order ->
+            if (requested.remaining() <= 0 || cursor != null && previous !== snapshot) {
+                refresh()
+                return@work
+            }
             var fallback = false
             result.onSuccess { received ->
+                error = null
+                readOnly = false
                 if (initialWindow && selected.window == FeedWindow.THREE_DAYS && !selected.unread &&
                     selected.category == null && selected.search.isBlank() && cursor == null
                 ) {
                     initialWindow = false
-                    if (received.items.isEmpty()) {
-                        query = query.copy(window = FeedWindow.WEEK)
-                        snapshot = null
-                        fallback = true
-                    } else {
-                        snapshot = received
-                    }
-                } else {
-                    snapshot = received
+                    fallback = received.items.isEmpty()
                 }
-            }.onFailure {
-                error = it
-                if (withdrawn(it)) snapshot = null
-            }
+                if (cursor == null || previous?.revision != received.revision) {
+                    loaded(requested)
+                    cache.publish(routeId, order) {
+                        if (fallback) cache.feed = null else remember(received, requested)
+                    }
+                }
+                snapshot = if (fallback) null else received
+            }.onFailure(::failedRead)
             if (fallback) {
+                query = query.copy(window = FeedWindow.WEEK)
                 refresh()
                 return@work
             }
-            if (result.isSuccess) loaded()
             scheduleFollowupPoll(snapshot?.followupStatus?.pendingCount?.let { it > 0 } == true)
-            render()
+            if (result.isSuccess) render()
         }
     }
 
@@ -963,8 +1122,10 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
         if (query == next) return
         query = next
         expansion.clear()
-        cache.feed = null
+        cache.discard(routeId)
         snapshot = null
+        error = null
+        readOnly = true
         refresh()
     }
 
@@ -988,22 +1149,18 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
     }
 
     private fun retryBlocked() {
-        if (!valid() || task.busy || retryingFollowup) return
+        if (!valid() || task.busy || retryingFollowup || readOnly || expireIfNeeded()) return
         retryingFollowup = true
         renderFollowupBanner()
-        work({ feed.retryBlocked() }) { result ->
+        work({ feed.retryBlocked() }) { result, _ ->
             retryingFollowup = false
-            result.onSuccess { refresh() }.onFailure {
-                error = it
-                if (withdrawn(it)) snapshot = null
-                render()
-            }
+            result.onSuccess { refresh() }.onFailure(::failedRead)
         }
     }
 
     private fun renderFollowupBanner() {
         followupBanner.removeAllViews()
-        if (activeActivityId != null) return
+        if (activeActivityId != null || readOnly) return
         val followup = snapshot?.followupStatus ?: return
         if (!followup.active) return
         val message = if (followup.blockedCount > 0) {
@@ -1026,7 +1183,6 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
             return
         }
         val view = snapshot
-        if (view != null) cache.feed = AssistantSnapshots.Feed(query, grouped, view)
         val items = view?.items.orEmpty()
         filters(buildList {
             add(AssistantFilter("all", MoteI18n.text("全部"), query.category == null))
@@ -1038,7 +1194,11 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
             when (filter) {
                 "all" -> select(query.copy(category = null))
                 "unread" -> select(query.copy(unread = !query.unread))
-                "grouped" -> { grouped = !grouped; render() }
+                "grouped" -> {
+                    grouped = !grouped
+                    cache.feed?.takeIf { it.query == query }?.let { cache.feed = it.copy(grouped = grouped) }
+                    render()
+                }
                 "window" -> chooseWindow(anchor)
                 else -> select(query.copy(category = filter.removePrefix("category:")))
             }
@@ -1070,7 +1230,7 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
                 }
             }
         }
-        if (view?.nextCursor != null && error == null) {
+        if (!readOnly && view?.nextCursor != null && error == null) {
             rows.addView(MoteComponents.button(ui, MoteI18n.text("加载更多")) { refresh(more = true) })
         }
     }
@@ -1130,7 +1290,7 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
             "artifact" -> MoteGlyph.FILE
             else -> MoteGlyph.PULSE
         }
-        val readable = !item.stale && (item.unread || item.discovery || item.hasActivity || item.evidenceRef != null)
+        val readable = !readOnly && !item.stale && (item.unread || item.discovery || item.hasActivity || item.evidenceRef != null)
         val target: (() -> Unit)? = if (readable) ({ open(item) }) else null
         addRow(row(
             item.title ?: MoteI18n.text("已失效"), item.summary, glyph, time = item.at?.let(MemoryDetailPanel::displayTime),
@@ -1141,17 +1301,19 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
     }
 
     private fun open(item: AssistantFeedRow) {
+        if (readOnly || expireIfNeeded() || snapshot?.items?.contains(item) != true) return
         if (!item.unread) { openSource(item); return }
-        work({ feed.open(item) }) { result ->
+        work({ feed.open(item) }) { result, order ->
             result.onSuccess { current ->
                 snapshot = snapshot?.opened(current, query.unread)
+                cache.feed?.takeIf { it.query == query && it.data.revision == snapshot?.revision }?.let {
+                    cache.publish(routeId, order) {
+                        cache.feed = it.copy(data = it.data.opened(current.summaryRow(), query.unread))
+                    }
+                }
                 render()
                 openSource(current)
-            }.onFailure {
-                error = it
-                if (withdrawn(it)) snapshot = null
-                render()
-            }
+            }.onFailure(::failedRead)
         }
     }
 
@@ -1185,7 +1347,8 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
         activityError = null
         installListHeader()
         render()
-        scheduleFollowupPoll(snapshot?.followupStatus?.pendingCount?.let { it > 0 } == true)
+        if (!hasSnapshot) invalidate()
+        else scheduleFollowupPoll(snapshot?.followupStatus?.pendingCount?.let { it > 0 } == true)
     }
 
     private fun loadActivity(id: String, cursor: String? = null) {
@@ -1200,26 +1363,29 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
                 history.copy(items = (previous.items + history.items).distinctBy { it.version })
             } else history
             card to merged
-        }) { result ->
+        }) { result, _ ->
             if (activeActivityId != id) return@work
             result.onSuccess { (card, history) ->
                 activityCard = card
                 activityHistory = history
             }.onFailure {
                 activityError = it
-                if (withdrawn(it)) { snapshot = null; activityCard = null; activityHistory = null }
+                activityCard = null
+                activityHistory = null
+                failedRead(it)
             }
             renderActivityDetail()
         }
     }
 
     private fun followCurrentActivity(card: AssistantCard) {
-        if (!valid() || task.busy) return
-        work({ feed.followActivity(card.id, card.revision) }) { result ->
+        if (!valid() || task.busy || activityCard != card || activityError != null) return
+        work({ feed.followActivity(card.id, card.revision) }) { result, _ ->
             result.onSuccess { loadActivity(card.id) }.onFailure {
                 activityError = it
-                if (withdrawn(it)) { snapshot = null; activityCard = null; activityHistory = null }
-                renderActivityDetail()
+                activityCard = null
+                activityHistory = null
+                failedRead(it)
             }
         }
     }
@@ -1229,7 +1395,7 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
         val card = activityCard
         val history = activityHistory
         status(when {
-            activityError != null && card == null -> AssistantTabStatus.FAILED
+            activityError != null && card == null -> assistantTabStatus(AssistantTabStatus.FEED_EMPTY, false, 0, activityError)
             card == null -> AssistantTabStatus.LOADING
             else -> null
         }) { loadActivity(id) }
@@ -1298,7 +1464,6 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
 
     override fun dispose() {
         pollHandler.removeCallbacks(pollTick)
-        pollHandler.removeCallbacks(midnight)
         super.dispose()
     }
 }
@@ -1311,10 +1476,13 @@ private class AssistantIdeasPage(
     private var filter = IdeasFilter.ALL
     private var searchQuery = ""
     private var snapshot: AssistantIdeasData? = null
-    override val hasSnapshot get() = snapshot != null
+    private var readOnly = true
+    override val hasSnapshot get() = snapshot != null && !readOnly
     private var calendar = emptyList<CalendarNeedRow>()
+    private var calendarLive = false
     private var ideasError: Throwable? = null
     private var calendarError: Throwable? = null
+    private var pendingStart: String? = null
     private var commandFailed = false
     private var reading = false
     private var commanding = false
@@ -1329,6 +1497,7 @@ private class AssistantIdeasPage(
             searchQuery = it.search
             snapshot = it.data
             calendar = it.calendar
+            loaded(it.time)
             render()
         }
         val search = LibraryBrowseUi.search(ui, "搜索点子", searchQuery).apply {
@@ -1341,13 +1510,14 @@ private class AssistantIdeasPage(
                 val next = s?.toString().orEmpty()
                 if (next == searchQuery) return
                 searchQuery = next
+                cache.ideas = cache.ideas?.copy(search = next)
                 render()
             }
             override fun afterTextChanged(s: Editable?) = Unit
         })
         root.addView(search, 0, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = ui.moteDp(10) })
         ui.assistantTabHeader(MoteI18n.text("点子"), MoteGlyph.MORE, "更多") { anchor ->
-            snapshot?.takeIf { it.canIgnoreAll }?.let { view ->
+            snapshot?.takeIf { !readOnly && it.canIgnoreAll }?.let { view ->
                 showMenu(anchor, listOf("全部忽略" to { command(view) { ideas.ignoreAll(view) } }))
             }
         }
@@ -1356,6 +1526,58 @@ private class AssistantIdeasPage(
     }
 
     override fun reload() { if (taskDetail == null) refresh(readCalendar = true) }
+
+    override fun discardSnapshot(denied: CentralFailure?) {
+        dismissControls()
+        pollHandler.removeCallbacks(pollTick)
+        readOnly = true
+        reading = false
+        commanding = false
+        commandFailed = false
+        snapshot = null
+        calendar = emptyList()
+        calendarLive = false
+        calendarError = null
+        pendingStart = null
+        ideasError = denied
+        if (taskDetail != null) {
+            taskDetail?.close()
+            taskDetail = null
+            root.removeAllViews()
+            root.addView(MoteComponents.banner(ui, null, MoteI18n.text("已失效"), actionLabel = MoteI18n.text("重试")) {
+                if (valid()) ui.navigate(routeId, remember = false)
+            })
+        } else render()
+    }
+
+    private fun remember(data: AssistantIdeasData, time: AssistantReadTime) {
+        val needs = calendar.take(30).map { it.copy(title = it.title.take(160)) }
+        fun List<AssistantIdeaRow>.summaries(limit: Int) = take(limit).map {
+            it.copy(actions = emptyList(), title = it.title.take(160), detail = it.detail?.take(160))
+        }
+        val yours = data.yours.summaries(30 - needs.size)
+        val mine = data.mine.summaries(30 - needs.size - yours.size)
+        val started = data.started.take(30 - needs.size - yours.size - mine.size).map {
+            it.copy(title = it.title?.take(160), progress = null)
+        }
+        val summary = data.copy(watermark = 0, questionWatermark = 0, yours = yours, mine = mine, started = started)
+        cache.ideas = AssistantSnapshots.Ideas(filter, searchQuery, summary, needs, time)
+    }
+
+    private fun restoreSummary() {
+        dismissControls()
+        readOnly = true
+        calendarLive = false
+        val saved = cache.ideas
+        snapshot = saved?.data
+        calendar = saved?.calendar.orEmpty()
+        if (saved != null) loaded(saved.time)
+    }
+
+    override fun showSummary() {
+        restoreSummary()
+        if (taskDetail == null) render()
+    }
 
     override fun onRefresh(onDone: () -> Unit) {
         taskDetail?.refresh(onDone) ?: super.onRefresh(onDone)
@@ -1376,8 +1598,11 @@ private class AssistantIdeasPage(
 
     private fun scheduleLivePoll() {
         pollHandler.removeCallbacks(pollTick)
-        val hasLive = taskDetail == null && snapshot?.started?.any { it.state in setOf("waiting", "running") } == true
-        if (!ui.eventsOnline && hasLive && valid()) pollHandler.postDelayed(pollTick, 3000L)
+        if (ui.eventsOnline || taskDetail != null || !valid()) return
+        if (ideasError is IOException || calendarError is IOException) pollHandler.postDelayed(pollTick, 30_000L)
+        else if (snapshot?.started?.any { it.state in setOf("waiting", "running") } == true) {
+            pollHandler.postDelayed(pollTick, 3000L)
+        }
     }
 
     private fun <T> withAcceptance(run: AssistantFeedViewModel.() -> T): T = synchronized(acceptanceLock) {
@@ -1390,48 +1615,92 @@ private class AssistantIdeasPage(
 
     private fun refresh(readCalendar: Boolean = false) {
         if (!valid() || task.busy) return
+        expireIfNeeded()
+        val time = AssistantReadTime()
+        val fetchCalendar = readCalendar || calendarError != null || cache.ideas == null
         ideasError = null
         commandFailed = false
-        if (readCalendar) calendarError = null
+        if (fetchCalendar) {
+            calendarLive = false
+            calendarError = null
+        }
         reading = true
         if (snapshot == null) render()
         work({
             val remote = runCatching {
                 val current = ideas.read()
-                withAcceptance { reconcileIdeaAcceptance() }
-                current
-            }
-            val needs = if (readCalendar && valid()) runCatching { ideas.calendarNeeds() } else null
+                withAcceptance {
+                    reconcileIdeaAcceptance()
+                    Triple(current, pendingCardId, error)
+                }
+            }.onFailure { if (withdrawn(it)) throw it }
+            val needs = if (fetchCalendar && valid()) runCatching { ideas.calendarNeeds() }
+                .onFailure { if (withdrawn(it)) throw it } else null
             remote to needs
-        }) { result ->
+        }) { result, order ->
             reading = false
+            if (time.remaining() <= 0) {
+                refresh(readCalendar = true)
+                return@work
+            }
+            // Only this page's live rows can stay clickable, never a shared summary.
+            val retainedCalendarTime = loadedAt?.takeIf { !fetchCalendar && calendarLive && it.remaining() > 0 }
             result.onSuccess { (remote, needs) ->
-                remote.onSuccess { snapshot = it; loaded() }
                 ideasError = remote.exceptionOrNull()
-                if (needs != null) {
-                    needs.onSuccess { calendar = it }
-                    calendarError = needs.exceptionOrNull()
+                if (needs != null) calendarError = needs.exceptionOrNull()
+                remote.onSuccess { (data, pending, changed) ->
+                    pendingStart = pending
+                    changed?.let(ui::notice)
+                    val prior = cache.ideas
+                    if (retainedCalendarTime == null) calendar = needs?.getOrNull() ?: prior?.calendar.orEmpty()
+                    // A live task poll cannot extend the lifetime of older calendar rows.
+                    val readTime = if (calendar.isEmpty() || needs?.isSuccess == true) time
+                        else retainedCalendarTime ?: prior?.time ?: time
+                    loaded(readTime)
+                    cache.publish(routeId, order) { remember(data, readTime) }
+                    readOnly = false
+                    snapshot = data
                 }
             }.onFailure { ideasError = it }
             if (withdrawn(ideasError) || withdrawn(calendarError)) {
-                cache.clear()
+                readOnly = true
                 snapshot = null
                 calendar = emptyList()
+                calendarLive = false
+            } else {
+                val freshCalendar = result.getOrNull()?.second?.getOrNull()
+                if (ideasError is IOException || calendarError is IOException) restoreSummary()
+                else calendarLive = freshCalendar != null || (ideasError == null && retainedCalendarTime != null)
+                // A fresh calendar can stand alone without unlocking or renewing older ideas.
+                if (ideasError != null && freshCalendar != null) {
+                    calendar = freshCalendar
+                    if (snapshot == null) loaded(time)
+                }
             }
-            render()
+            if (taskDetail == null) render()
             scheduleLivePoll()
         }
     }
 
     private fun command(view: AssistantIdeasData, send: () -> AssistantIdeasData) {
-        if (!valid() || snapshot != view || commanding) return
+        if (!valid() || readOnly || expireIfNeeded() || snapshot !== view || commanding) return
         if (reading) { discardRead(); reading = false }
         commanding = true
         render()
-        work(send) { result ->
+        work(send) { result, _ ->
             commanding = false
             result.onSuccess { updated ->
                 snapshot = updated
+                // Reads started before confirmation can still contain the handled ideas.
+                // Remove only those rows from the shared summary, which may be newer than this window.
+                cache.publish(routeId, cache.nextOrder()) {
+                    val saved = cache.ideas ?: return@publish
+                    val removed = (view.yours + view.mine) - (updated.yours + updated.mine).toSet()
+                    fun handled(row: AssistantIdeaRow) = removed.any { it.source == row.source && it.id == row.id }
+                    cache.ideas = saved.copy(data = saved.data.copy(
+                        yours = saved.data.yours.filterNot(::handled), mine = saved.data.mine.filterNot(::handled),
+                    ))
+                }
                 render()
                 ui.ideasCountChanged?.invoke(updated.pendingCount)
                 refresh()
@@ -1440,8 +1709,15 @@ private class AssistantIdeasPage(
                     ideasError = it
                     snapshot = null
                     calendar = emptyList()
+                    calendarLive = false
+                    readOnly = true
                 } else {
-                    commandFailed = true
+                    ideasError = it
+                    commandFailed = it !is IOException
+                    showSummary()
+                    ui.notice(MoteI18n.text("结果尚未确认，检查或重试原请求"))
+                    scheduleLivePoll()
+                    return@onFailure
                 }
                 render()
             }
@@ -1449,13 +1725,12 @@ private class AssistantIdeasPage(
     }
 
     private fun perform(view: AssistantIdeasData, row: AssistantIdeaRow, action: IdeaAction) {
-        if (!valid() || commanding || snapshot != view) return
+        if (!valid() || readOnly || expireIfNeeded() || commanding || snapshot !== view) return
         if (action == IdeaAction.ANSWER) ui.openAdvancedWeb(row.answer()) else command(view) { ideas.handle(view, row, action) }
     }
 
     private fun render() {
         val view = snapshot
-        if (view != null) cache.ideas = AssistantSnapshots.Ideas(filter, searchQuery, view, calendar)
         val yours = view?.yours.orEmpty()
         val mine = view?.mine.orEmpty()
         val started = view?.started.orEmpty()
@@ -1464,18 +1739,24 @@ private class AssistantIdeasPage(
         filters(IdeasFilter.entries.zip(counts).map { (option, count) ->
             val label = if (view == null && calendar.isEmpty()) MoteI18n.text(option.label) else "${MoteI18n.text(option.label)} $count"
             AssistantFilter(option.name, label, option == filter)
-        }) { selected, _ -> filter = IdeasFilter.valueOf(selected); render() }
+        }) { selected, _ ->
+            filter = IdeasFilter.valueOf(selected)
+            cache.ideas = cache.ideas?.copy(filter = filter)
+            render()
+        }
         rows.removeAllViews()
         val shown = view.rows(filter, calendar, searchQuery)
         for (item in shown) when (item) {
-            is CalendarNeedRow -> addRow(row(item.title, MoteI18n.text("时间待补充"), MoteGlyph.CALENDAR, onClick = {
-                activity.startActivity(Intent(activity, CalendarActionsActivity::class.java).putExtra("actionId", item.id))
-            }).apply { tag = "ideas-calendar:${item.id}" })
+            is CalendarNeedRow -> addRow(row(item.title, MoteI18n.text("时间待补充"), MoteGlyph.CALENDAR, onClick = if (!calendarLive) null else ({
+                if (calendarLive && !expireIfNeeded() && calendar.any { it === item }) {
+                    activity.startActivity(Intent(activity, CalendarActionsActivity::class.java).putExtra("actionId", item.id))
+                }
+            })).apply { tag = "ideas-calendar:${item.id}" })
             is AssistantIdeaRow -> addIdea(requireNotNull(view), item)
             is StartedIdeaRow -> {
                 val progress = item.title?.let { MoteI18n.text("已开始") + " · " + (item.progress ?: AssistantPresentation.operation(item.state)) }
                 val check = item.title?.let { MoteComponents.icon(ui, MoteGlyph.CHECK, NativeColorRole.SUCCESS) }
-                val openTask: (() -> Unit)? = if (item.title == null) null else ({ openTask(item.id) })
+                val openTask: (() -> Unit)? = if (item.title == null || readOnly) null else ({ openTask(item.id) })
                 addRow(row(item.title ?: MoteI18n.text("已失效"), progress, MoteGlyph.FILE, trailing = check, onClick = openTask).apply {
                     tag = "ideas-started:${item.id}"
                 })
@@ -1483,6 +1764,7 @@ private class AssistantIdeasPage(
         }
         val state = when {
             commandFailed -> AssistantTabStatus.COMMAND_FAILED
+            ideasError is IOException || calendarError is IOException -> AssistantTabStatus.OFFLINE
             view != null && calendarError != null -> AssistantTabStatus.PARTIAL
             else -> assistantTabStatus(AssistantTabStatus.IDEAS_EMPTY, view != null, shown.size, ideasError ?: calendarError)
         }
@@ -1492,26 +1774,28 @@ private class AssistantIdeasPage(
     }
 
     private fun addIdea(view: AssistantIdeasData, item: AssistantIdeaRow) {
+        fun label(action: IdeaAction) =
+            if (action == IdeaAction.START && item.id == pendingStart) "重试同一请求" else action.label
         val actions = LinearLayout(ui).apply {
             gravity = Gravity.CENTER_VERTICAL
             for (action in item.actions) {
                 val tap: (View) -> Unit = { perform(view, item, action) }
                 val control = if (action == IdeaAction.IGNORE) MoteComponents.iconButton(ui, MoteGlyph.CLOSE, action.label, onClick = tap)
-                else MoteComponents.button(ui, MoteI18n.text(action.label), MoteUi.ButtonRole.TEXT, tap).apply {
+                else MoteComponents.button(ui, MoteI18n.text(label(action)), MoteUi.ButtonRole.TEXT, tap).apply {
                     minimumWidth = 0
                     minWidth = 0
                     setPadding(ui.moteDp(8), 0, ui.moteDp(8), 0)
                 }
                 control.tag = "ideas-action:${item.id}:${action.wire}"
-                control.isEnabled = !commanding
+                control.isEnabled = !readOnly && !commanding
                 addView(control, LinearLayout.LayoutParams(-2, -2))
             }
         }
         val icon = if (IdeaAction.ANSWER in item.actions) MoteGlyph.ASK else MoteGlyph.BOLT
         val row = row(item.title, item.detail, icon, trailing = actions).apply {
             tag = "ideas-row:${item.id}"
-            if (item.actions.isNotEmpty()) setOnLongClickListener { anchor ->
-                showMenu(anchor, item.actions.map { it.label to { perform(view, item, it) } })
+            if (!readOnly && item.actions.isNotEmpty()) setOnLongClickListener { anchor ->
+                showMenu(anchor, item.actions.map { label(it) to { perform(view, item, it) } })
                 true
             }
         }
@@ -1519,6 +1803,7 @@ private class AssistantIdeasPage(
     }
 
     private fun openTask(id: String) {
+        if (readOnly || expireIfNeeded() || !valid()) return
         if (reading) { discardRead(); reading = false }
         pollHandler.removeCallbacks(pollTick)
         screen.setBack { ui.navigate(routeId, remember = false) }
@@ -1754,7 +2039,7 @@ private class AssistantGoalsPage(screen: CentralScreens, parent: ViewGroup, owne
     init {
         parent.addView(root)
         screen.clearBack()
-        ui.assistantTabHeader(MoteI18n.text("目标"), MoteGlyph.PLUS, MoteI18n.text("新建目标")) { if (valid() && !task.busy) create() }
+        ui.assistantTabHeader(MoteI18n.text("目标"), MoteGlyph.PLUS, MoteI18n.text("新建目标")) { if (valid() && !task.busy && snapshot != null) create() }
         ui.goalsRevisionChanged = { revision ->
             val previous = latestRevision
             latestRevision = revision
@@ -1765,16 +2050,37 @@ private class AssistantGoalsPage(screen: CentralScreens, parent: ViewGroup, owne
         root.addView(rows)
         cache.goals?.let {
             grouping = it.grouping
-            snapshot = it.data
-            matters = it.matters
-            routines = it.routines
-            render()
+            showSummary()
         }
         tabs.select(grouping.wire)
         refresh()
     }
 
     override fun reload() = refresh()
+
+    override fun showSummary() {
+        snapshot = null
+        matters = emptyMap()
+        routines = emptyList()
+        rows.removeAllViews()
+        cache.goals?.takeIf { it.grouping == grouping }?.let { saved ->
+            loaded(saved.time)
+            saved.titles.forEach { label(rows, it, NativeFontRole.ROW) }
+        }
+    }
+
+    override fun discardSnapshot(denied: CentralFailure?) {
+        commandPending = false
+        editor?.dismiss()
+        picker?.dismiss()
+        matterMenu?.dismiss()
+        snapshot = null
+        matters = emptyMap()
+        routines = emptyList()
+        expandedRecordings.clear()
+        rows.removeAllViews()
+        if (denied != null) failure(denied)
+    }
 
     override fun onPause() {
         super.onPause()
@@ -1784,7 +2090,7 @@ private class AssistantGoalsPage(screen: CentralScreens, parent: ViewGroup, owne
 
     private fun select(next: GoalGrouping) {
         if (grouping == next || commandPending) return
-        cache.goals = null
+        cache.discard(routeId)
         grouping = next
         tabs.select(grouping.wire)
         snapshot = null
@@ -1802,6 +2108,7 @@ private class AssistantGoalsPage(screen: CentralScreens, parent: ViewGroup, owne
         if (!valid()) return
         if (task.busy) { invalidate(); return }
         val selected = grouping
+        val time = AssistantReadTime()
         val previousMatters = matters
         if (snapshot == null) {
             status.removeAllViews()
@@ -1812,15 +2119,20 @@ private class AssistantGoalsPage(screen: CentralScreens, parent: ViewGroup, owne
             val loadedMatters = runCatching { api.matters() }.getOrElse { if (withdrawn(it)) throw it else previousMatters }
             val loadedRoutines = runCatching { api.routines() }.onFailure { if (withdrawn(it)) throw it }
             GoalsBundle(goals, loadedMatters, loadedRoutines)
-        }) { result ->
-            if (selected != grouping) { refresh(); return@work }
+        }) { result, order ->
+            if (selected != grouping || time.remaining() <= 0) { refresh(); return@work }
             result.onSuccess { bundle ->
                 status.removeAllViews()
-                loaded()
+                loaded(time)
                 snapshot = bundle.snapshot
                 matters = bundle.matters
                 routines = bundle.routines.getOrDefault(routines)
                 routinesError = bundle.routines.exceptionOrNull()
+                cache.publish(routeId, order) {
+                    val titles = bundle.snapshot.groups.asSequence().flatMap { it.sections.asSequence() }
+                        .flatMap { it.asSequence() }.map { it.title } + bundle.routines.getOrNull().orEmpty().asSequence().map { it.goal }
+                    cache.goals = AssistantSnapshots.Goals(grouping, titles.take(30).map { it.take(160) }.toList(), time)
+                }
                 render()
             }.onFailure(::failure)
         }
@@ -1830,6 +2142,7 @@ private class AssistantGoalsPage(screen: CentralScreens, parent: ViewGroup, owne
         val code = (error as? CentralFailure)?.status
         val invalid = code in setOf(401, 403, 404, 409, 410)
         if (invalid) { snapshot = null; matters = emptyMap(); routines = emptyList(); rows.removeAllViews() }
+        if (error is IOException) showSummary()
         status.removeAllViews()
         val message = when {
             code == 409 -> MoteI18n.text("目标已变化")
@@ -1843,9 +2156,10 @@ private class AssistantGoalsPage(screen: CentralScreens, parent: ViewGroup, owne
     private fun command(row: GoalRow, action: GoalAction) {
         if (!valid() || task.busy || snapshot?.groups?.none { group -> group.sections.any { row in it } } != false) return
         commandPending = true
-        work({ api.run(row, action) }) { result ->
+        work({ api.run(row, action) }) { result, _ ->
             commandPending = false
             result.onSuccess { change ->
+                if (change == GoalChange.REMOVED) cache.discard(routeId)
                 snapshot = snapshot?.apply(row, change)
                 render()
                 refresh()
@@ -1856,7 +2170,7 @@ private class AssistantGoalsPage(screen: CentralScreens, parent: ViewGroup, owne
     private fun runMatterCommand(command: JSONObject) {
         if (!valid() || task.busy) return
         commandPending = true
-        work({ api.matterCommand(command) }) { result ->
+        work({ api.matterCommand(command) }) { result, _ ->
             commandPending = false
             result.onSuccess { refresh() }.onFailure(::failure)
         }
@@ -1865,7 +2179,7 @@ private class AssistantGoalsPage(screen: CentralScreens, parent: ViewGroup, owne
     private fun toggleRoutine(rule: AssistantRoutine) {
         if (!valid() || task.busy) return
         commandPending = true
-        work({ api.toggleRoutine(rule) }) { result ->
+        work({ api.toggleRoutine(rule) }) { result, _ ->
             commandPending = false
             result.onSuccess { updated ->
                 routines = routines.map { if (it.id == updated.id) updated else it }
@@ -1929,7 +2243,6 @@ private class AssistantGoalsPage(screen: CentralScreens, parent: ViewGroup, owne
     }
 
     private fun render() {
-        snapshot?.let { cache.goals = AssistantSnapshots.Goals(grouping, it, matters, routines) }
         rows.removeAllViews()
         val groups = snapshot?.groups.orEmpty().filter { group -> group.recordingItems.isNotEmpty() || group.sections.any { it.isNotEmpty() } }
         if (groups.isEmpty() && routines.isEmpty() && routinesError == null) label(rows, MoteI18n.text("没有待办"), NativeFontRole.BODY)
@@ -2166,7 +2479,7 @@ private class AssistantGoalsPage(screen: CentralScreens, parent: ViewGroup, owne
             commandPending = true
             save.isEnabled = false
             val deadline = due
-            work({ api.create(name, deadline) }) { result ->
+            work({ api.create(name, deadline) }) { result, _ ->
                 commandPending = false
                 save.isEnabled = true
                 result.onSuccess { dialog.dismiss(); refresh() }.onFailure {

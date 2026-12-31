@@ -4,7 +4,7 @@ import type {BrowserEvidence} from '@mote/shared';
 import {readUtf16Range} from './unicode-slice.js';
 import {sourceContentTime,formatEvidenceRef,parseArtifactRef,parseEvidenceRef,fileViewSchema,type FileView,type CaptureRecord,type SourceConnection} from '@mote/shared';
 import type {Memory} from './memory-schema.js';
-import type {CaptureContextRead,MemoryRead} from './evidence-read-ports.js';
+import type {CaptureContextRead,ContextMemoryRevision,MemoryRead} from './evidence-read-ports.js';
 import type {SourceStore} from './sources.js';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import {StoreError,type Range} from './evidence-store.js';
@@ -114,6 +114,7 @@ const position=(r:CaptureRecord)=>Buffer.from(JSON.stringify({t:new Date(sourceC
 const MAX_SCAN=200;
 const DEFAULT_LIMIT=20;
 const MAX_LIMIT=100;
+const MAX_MEMORY_PAGES=20;
 const DEFAULT_SNIPPET=400;
 const MAX_RESPONSE_CHARACTERS=16000;
 
@@ -210,7 +211,12 @@ export interface ContextQueryMetadata {
   latestMemoryCreatedAt():Promise<string|null>;
 }
 
-type ContextMemoryRead=Pick<MemoryRead,'memory'|'memoryPage'|'memoryAsync'|'memoryPageAsync'>;
+type ContextMemoryRead=Pick<MemoryRead,'memoryAsync'> & {
+  page(args:ContextQueryInput):ReturnType<MemoryRead['memoryPageAsync']>;
+  cursorFor(id:string):Promise<string|null>;
+  revision(scope:ContextQueryInput):Promise<ContextMemoryRevision>;
+  stillCurrent(items:Memory[],scope:ContextQueryInput,revision:ContextMemoryRevision):Promise<boolean>;
+};
 
 export class ContextQuery {
   constructor(
@@ -335,32 +341,87 @@ export class ContextQuery {
     type Position={kind:'context';hash:string;records?:string|null;memories?:string|null};
     let position:Position={kind:'context',hash};
     if(raw.cursor){try{position=JSON.parse(Buffer.from(raw.cursor,'base64url').toString());if(position.kind!=='context'||position.hash!==hash)throw Error();}catch(error){if(error instanceof StoreError)throw error;throw new StoreError('Invalid context cursor');}}
-    const base:ContextBundle={stableMemories:[],recentSessions:[],recentRecords:[],coverage:pageCoverage(0,0,0,[],{lastCaptureAt:await this.metadata.archive.latestCaptureAt()},null,false),nextCursor:null,truncated:false};
-    const next:Position={...position};let total=0,budgetStopped=false;
-    // Each item advances only its own channel. No hidden item can be skipped by a presentation trim.
-    for(const channel of ['memories','records'] as const){
-      if(next[channel]===null||channel==='memories'&&raw.includeMemories===false){next[channel]=null;continue;}
-      for(let n=0;n<boundLimit(raw.limit)&&total<boundLimit(raw.limit);n++){
-        let item:ContextCard|undefined,cursor:string|null;
-        if(channel==='records'){
-          const page=await this.search({...raw,cursor:next.records??undefined,limit:1,maxCharacters:max});item=page.items[0];cursor=page.nextCursor;base.coverage.recordsScanned+=page.coverage.recordsScanned;
-        }else{
-          const page=await this.memory.memoryPageAsync({...raw,cursor:next.memories??undefined,status:'published',layer:'memory',includeStale:false,level:'detail',limit:1},false);const memory=page.items[0];
-          if(memory&&!('evidenceIds' in memory))throw new StoreError('Memory detail unavailable',409);
-          item=memory?cardFromMemory(memory):undefined;cursor=page.nextCursor;base.coverage.memoriesScanned+=page.items.length;
+    const continuation=(value:Position)=>value.records===null&&value.memories===null?null:Buffer.from(JSON.stringify(value)).toString('base64url');
+    const limit=boundLimit(raw.limit),budget=max-32;
+    // Each read consumes one catalog page (at most 100 candidates). Refills
+    // and retries share the request's allowance, including fully filtered pages.
+    let pagesLeft=MAX_MEMORY_PAGES;
+    retry:for(let attempt=0;attempt<3&&pagesLeft>0;attempt++){
+      const base:ContextBundle={stableMemories:[],recentSessions:[],recentRecords:[],coverage:pageCoverage(0,0,0,[],{lastCaptureAt:await this.metadata.archive.latestCaptureAt()},null,false),nextCursor:null,truncated:false};
+      const next:Position={...position};
+      let budgetStopped=false;
+      const size=(candidate:Position)=>JSON.stringify({...base,nextCursor:continuation(candidate)}).length;
+      const fits=(candidate:Position)=>size(candidate)<=budget;
+      if(scope.includeMemories===false)next.memories=null;
+      const pins:Memory[]=[];
+      const start=next.memories;
+      const revision=start===null?undefined:await this.memory.revision({...scope,cursor:start});
+      while(next.memories!==null&&pins.length<limit&&pagesLeft){
+        const room=budget-size({...next,memories:null});
+        const take=Math.min(DEFAULT_LIMIT,limit-pins.length,Math.max(1,Math.ceil(room/DEFAULT_SNIPPET)));
+        pagesLeft--;
+        const page=await this.memory.page({...scope,cursor:next.memories,limit:take});
+        if(page.nextCursor&&page.nextCursor===next.memories)throw new StoreError('Memory cursor did not advance',409);
+        for(const memory of page.items){
+          if(!('evidenceIds' in memory))throw new StoreError('Memory detail unavailable',409);
+          pins.push(memory);
+          base.stableMemories.push(cardFromMemory(memory));
         }
-        if(!item){next[channel]=cursor;if(!cursor)break;continue;}
-        const items=channel==='records'?base.recentRecords:base.stableMemories;items.push(item);
-        const candidate={...next,[channel]:cursor};base.nextCursor=Buffer.from(JSON.stringify(candidate)).toString('base64url');
-        if(JSON.stringify(base).length>max-32){items.pop();budgetStopped=true;break;}
-        next[channel]=cursor;total++;if(!cursor)break;
+        base.coverage.memoriesScanned=pins.length;
+        // Check the serialized bundle before crossing a catalog page. A trim
+        // must resume at the delivered prefix, never at the end of lookahead.
+        let cursor=page.nextCursor;
+        while(pins.length&&!fits({...next,memories:cursor})){
+          budgetStopped=true;
+          do{
+            pins.pop();
+            base.stableMemories.pop();
+            base.coverage.memoriesScanned--;
+          }while(pins.length&&!fits({...next,memories:null}));
+          if(!pins.length)break;
+          cursor=await this.memory.cursorFor(pins[pins.length-1].id);
+          if(!cursor)continue retry;
+        }
+        next.memories=budgetStopped&&!pins.length?position.memories:cursor;
+        if(budgetStopped)break;
       }
+      // Count the first card that did not fit, excluding unused lookahead and rechecks.
+      if(budgetStopped)base.coverage.memoriesScanned++;
+      let total=base.stableMemories.length;
+      for(let n=0;next.records!==null&&n<limit&&total<limit;n++){
+        const page=await this.search({...scope,cursor:next.records,limit:1,maxCharacters:max});
+        base.coverage.recordsScanned+=page.coverage.recordsScanned;
+        const item=page.items[0];
+        if(item){
+          base.recentRecords.push(item);
+          if(!fits({...next,records:page.nextCursor})){
+            // A fully filtered window may leave room for the record only after
+            // Memory is exhausted. Advance that window without consuming the record.
+            const defer=!total&&next.memories!=null&&next.memories!==start&&
+              fits({...next,memories:null,records:page.nextCursor});
+            base.recentRecords.pop();
+            budgetStopped=!defer;
+            break;
+          }
+          total++;
+        }
+        next.records=page.nextCursor;
+      }
+      // A filtered window can advance the cursor even without delivered pins.
+      if(start!==null&&(!revision||!await this.memory.stillCurrent(pins,scope,revision)))continue;
+      base.nextCursor=continuation(next);
+      base.truncated=base.coverage.truncated=Boolean(base.nextCursor);
+      base.coverage.recordsReturned=base.recentRecords.length;
+      base.coverage.memoriesReturned=base.stableMemories.length;
+      if(scope.includeRecentSessions!==false)for(const session of this.sessionCards(base.recentRecords,scope)){
+        base.recentSessions.push(session);
+        if(JSON.stringify(base).length>max){base.recentSessions.pop();break;}
+      }
+      if(!total&&budgetStopped)throw new StoreError('Context response budget too small for one item',413);
+      if(JSON.stringify(base).length>max)throw new StoreError('Context response budget too small',413);
+      return base;
     }
-    base.nextCursor=next.records!==null||next.memories!==null?Buffer.from(JSON.stringify(next)).toString('base64url'):null;
-    base.truncated=Boolean(base.nextCursor);base.coverage.recordsReturned=base.recentRecords.length;base.coverage.memoriesReturned=base.stableMemories.length;base.coverage.truncated=base.truncated;
-    if(raw.includeRecentSessions!==false)for(const session of this.sessionCards(base.recentRecords,raw)){base.recentSessions.push(session);if(JSON.stringify(base).length>max){base.recentSessions.pop();break;}}
-    if(!total&&budgetStopped)throw new StoreError('Context response budget too small for one item',413);
-    return base;
+    throw new StoreError('Context memories changed during read',409);
   }
 
   private sessionCards(records:ContextCard[],scope:ContextQueryInput):ContextCard[] {

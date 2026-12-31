@@ -31,33 +31,33 @@ final class HomeModel {
     typealias CalendarNeedsLoader = @MainActor (StoredConnection) async throws -> [HomeHighlight]
 
     private(set) var presentation: HomePresentation
+    @ObservationIgnored private(set) var refreshStartedAt: Date?
 
     private let calendar: Calendar
+    private let now: @MainActor () -> Date
     private let session: URLSession
-    private let fileManager: FileManager
+    private let connectionProvider: () -> StoredConnection?
     private let localStateLoader: () -> LocalState
     private let insightLoader: InsightLoader
     private let originalsLoader: OriginalsLoader?
-    private let calendarNeedsLoader: CalendarNeedsLoader
-    private var centralOriginals: [HomeOriginal] = []
-    private var centralOrigin: String?
-    private var scheduleHighlights: [HomeHighlight] = []
+    private let calendarNeedsLoader: CalendarNeedsLoader?
+    private var centralOriginals: (readAt: Date, items: [HomeOriginal])?
+    private var centralConnection: StoredConnection?
+    private var scheduleHighlights: (readAt: Date, items: [HomeHighlight])?
     private var discoveryHighlights: [HomeHighlight] = []
     private var refreshGeneration = 0
 
-    private var highlights: [HomeHighlight] {
-        scheduleHighlights + discoveryHighlights
-    }
-
     init(calendar: Calendar = .current, session: URLSession = .shared, fileManager: FileManager = .default,
+         now: @escaping @MainActor () -> Date = { Date() },
          localState: LocalStateLoader? = nil, insightLoader: InsightLoader? = nil,
          originalsLoader: OriginalsLoader? = nil, calendarNeedsLoader: CalendarNeedsLoader? = nil) {
         self.calendar = calendar
+        self.now = now
         self.session = session
-        self.fileManager = fileManager
         let injected = localState != nil || insightLoader != nil || originalsLoader != nil
-        self.localStateLoader = {
-            if let localState {
+        if let localState {
+            self.connectionProvider = { localState().connection }
+            self.localStateLoader = {
                 let injectedState = localState()
                 return LocalState(
                     connection: injectedState.connection,
@@ -66,41 +66,57 @@ final class HomeModel {
                     originals: []
                 )
             }
-            return Self.readLocalState(fileManager: fileManager)
+        } else {
+            // Recheck access without decoding drafts and queued attachments on every page.
+            let readConnection = { try? MoteStorage.connectionStore(fileManager: fileManager).read() }
+            self.connectionProvider = readConnection
+            self.localStateLoader = { Self.readLocalState(connection: readConnection(), fileManager: fileManager) }
         }
         self.insightLoader = insightLoader ?? { connection in
             let client = try CentralClient(serverUrl: connection.serverUrl, token: connection.token, session: session)
             return try await client.insights(limit: 30).items
         }
         self.originalsLoader = originalsLoader
-        if let calendarNeedsLoader {
-            self.calendarNeedsLoader = calendarNeedsLoader
-        } else if injected {
+        if injected && calendarNeedsLoader == nil {
             self.calendarNeedsLoader = { _ in [] }
         } else {
-            self.calendarNeedsLoader = { connection in
-                let client = try CentralClient(serverUrl: connection.serverUrl, token: connection.token, session: session)
-                return try await client.calendarNeeds()
-            }
+            self.calendarNeedsLoader = calendarNeedsLoader
         }
         let local = self.localStateLoader()
-        let origin = local.connection?.serverUrl ?? ""
-        centralOrigin = local.connection?.serverUrl
+        centralConnection = local.connection
         presentation = Self.makePresentation(
-            local: local, central: [], origin: origin, highlights: [], calendar: calendar
+            local: local, central: [], highlights: [], calendar: calendar
         )
     }
 
+    private func resetCentral(for connection: StoredConnection?) {
+        centralConnection = connection
+        centralOriginals = nil
+        scheduleHighlights = nil
+        discoveryHighlights = []
+    }
+
+    private func isCurrent(_ connection: StoredConnection, _ generation: Int, error: Error? = nil) -> Bool {
+        // A late failure must not invalidate a newer refresh, even for the same connection.
+        guard generation == refreshGeneration else { return false }
+        let denied = error.map(InsightPresentation.isDenied) ?? false
+        if connectionProvider() != connection || denied {
+            refreshGeneration += 1
+            resetCentral(for: nil)
+            render(localStateLoader())
+            return false
+        }
+        return !Task.isCancelled && !(error is CancellationError) && (error as? URLError)?.code != .cancelled
+    }
+
     func refresh() async {
+        guard !Task.isCancelled else { return }
+        refreshStartedAt = now()
         refreshGeneration += 1
         let generation = refreshGeneration
         let local = localStateLoader()
-        let origin = local.connection?.serverUrl
-        if centralOrigin != origin {
-            centralOrigin = origin
-            centralOriginals = []
-            scheduleHighlights = []
-            discoveryHighlights = []
+        if centralConnection != local.connection {
+            resetCentral(for: local.connection)
         }
         render(local)
 
@@ -116,47 +132,43 @@ final class HomeModel {
                 )
                 items = try await client.originals(limit: 30).items
             }
-            guard generation == refreshGeneration else { return }
-            centralOriginals = items.map { Self.original(from: $0) }
+            guard isCurrent(connection, generation) else { return }
+            centralOriginals = (now(), items.prefix(30).map { Self.original(from: $0, now: now) })
             render(local)
-        } catch CentralError.http(let status, _) where status == 401 || status == 403 {
-            guard generation == refreshGeneration else { return }
-            centralOriginals = []
-            scheduleHighlights = []
-            discoveryHighlights = []
-            render(local)
-            return
         } catch {
-            guard generation == refreshGeneration else { return }
-            render(local)
+            guard isCurrent(connection, generation, error: error) else { return }
         }
 
         do {
-            let needs = try await calendarNeedsLoader(connection)
-            guard generation == refreshGeneration else { return }
-            scheduleHighlights = needs
-            render(local)
-        } catch CentralError.http(let status, _) where status == 401 || status == 403 {
-            guard generation == refreshGeneration else { return }
-            scheduleHighlights = []
+            let needs: [HomeHighlight]
+            if let calendarNeedsLoader {
+                needs = try await calendarNeedsLoader(connection)
+            } else {
+                let client = try CentralClient(serverUrl: connection.serverUrl, token: connection.token, session: session)
+                // The scan may issue several requests before returning the home highlights.
+                let actions = try await CalendarNeeds.scan { @MainActor @Sendable cursor in
+                    guard self.isCurrent(connection, generation) else { throw CancellationError() }
+                    return try await client.calendarActions(cursor: cursor)
+                }
+                needs = CalendarActionPolicy.homeHighlights(actions)
+            }
+            guard isCurrent(connection, generation) else { return }
+            scheduleHighlights = (now(), Array(needs.prefix(CalendarNeeds.shown)))
             render(local)
         } catch {
-            guard generation == refreshGeneration else { return }
-            render(local)
+            guard isCurrent(connection, generation, error: error) else { return }
         }
 
-        // Discovery is an independent read of archived reports. Any failure,
-        // including a stopped insight capability or a revoked read, only
-        // clears this block; recent records and calendar needs stay as they are.
+        // A non-authorization failure in the archive clears only discovery.
         do {
             let insights = try await insightLoader(connection)
-            guard generation == refreshGeneration else { return }
+            guard isCurrent(connection, generation) else { return }
             discoveryHighlights = InsightPresentation.featured(insights).flatMap {
                 InsightPresentation.homeHighlight($0, calendar: calendar)
             }.map { [$0] } ?? []
             render(local)
         } catch {
-            guard generation == refreshGeneration else { return }
+            guard isCurrent(connection, generation, error: error) else { return }
             discoveryHighlights = []
             render(local)
         }
@@ -169,8 +181,7 @@ final class HomeModel {
         let originals: [HomeOriginal]
     }
 
-    private static func readLocalState(fileManager: FileManager) -> LocalState {
-        let connection = (try? MoteStorage.connectionStore(fileManager: fileManager).read()) ?? nil
+    private static func readLocalState(connection: StoredConnection?, fileManager: FileManager) -> LocalState {
         let hasDraft = (try? MoteStorage.editorDraftStore(fileManager: fileManager).load())
             .map { !$0.isEmpty } ?? false
         let items = (try? MoteStorage.sendQueue(fileManager: fileManager).pending()) ?? []
@@ -183,11 +194,19 @@ final class HomeModel {
     }
 
     private func render(_ local: LocalState) {
+        // Foreground refresh renders once before awaiting either Central read.
+        let current = now()
+        func expired(_ readAt: Date) -> Bool {
+            let age = current.timeIntervalSince(readAt)
+            return age < 0 || age >= 86_400 || !calendar.isDate(readAt, inSameDayAs: current)
+        }
+        if let readAt = centralOriginals?.readAt, expired(readAt) { centralOriginals = nil }
+        if let readAt = scheduleHighlights?.readAt, expired(readAt) { scheduleHighlights = nil }
+
         presentation = Self.makePresentation(
             local: local,
-            central: centralOriginals,
-            origin: centralOrigin ?? "",
-            highlights: highlights,
+            central: centralOriginals?.items ?? [],
+            highlights: (scheduleHighlights?.items ?? []) + discoveryHighlights,
             calendar: calendar
         )
     }
@@ -195,7 +214,6 @@ final class HomeModel {
     private static func makePresentation(
         local: LocalState,
         central: [HomeOriginal],
-        origin: String,
         highlights: [HomeHighlight] = [],
         calendar: Calendar
     ) -> HomePresentation {
@@ -213,7 +231,7 @@ final class HomeModel {
             facts: facts,
             hasDraft: local.hasDraft,
             highlights: highlights,
-            originals: HomeFeed.merge(local: local.originals, central: central, origin: origin),
+            originals: HomeFeed.merge(local: local.originals, central: central, origin: local.connection?.serverUrl ?? ""),
             calendar: calendar
         )
     }
@@ -243,8 +261,8 @@ final class HomeModel {
         .map { $0 }
     }
 
-    private static func original(from preview: CapturePreview) -> HomeOriginal {
-        let capturedAt = CentralTimestamp.parse(preview.capturedAt) ?? Date()
+    private static func original(from preview: CapturePreview, now: @MainActor () -> Date) -> HomeOriginal {
+        let capturedAt = CentralTimestamp.parse(preview.capturedAt) ?? now()
         return HomeOriginal(
             id: preview.id,
             deviceId: preview.deviceId,

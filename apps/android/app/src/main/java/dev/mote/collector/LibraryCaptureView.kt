@@ -72,6 +72,7 @@ internal class LibraryCaptureView(
     @Volatile private var stamp = 0
     private var refreshPending = false
     private var session: Pair<String, Long>? = null
+    private var authorized = false
     private data class Filter(val source: LibrarySourceFilter, val query: String, val category: String, val day: String, val location: String)
     private fun filter() = Filter(selectedSource, query, category, day, location)
     private var displayedFilter: Filter? = null
@@ -84,6 +85,10 @@ internal class LibraryCaptureView(
     @Volatile private var verifiedConnection: Pair<String, Long>? = null
     private val refreshPolicy = LocalStatusProducer.get(activity).state.value.let { dev.mote.collector.plugins.NativeLibraryPlugin.owner(activity).refreshPolicy(it.revision.records, it.active?.records?.takeIf { _ -> it.error == null }) }
     private val uiHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val checkConnection = Runnable {
+        discardStaleSearchAccess(runCatching { CentralAccess.resolve(activity) }.getOrNull())
+    }
+    private val stopObservingConnection = Settings(activity).observeConnection { uiHandler.post(checkConnection) }
     private var incrementalScheduled = false
     private var incrementalPending = false
     private var pendingFullRefresh = false
@@ -133,6 +138,11 @@ internal class LibraryCaptureView(
     private fun phoneRecent() = selectedSource == LibrarySourceFilter.Phone && query.isBlank() && category == "all" && day.isBlank()
     private fun scopedList() = !phoneRecent() && (query.isNotBlank() || selectedSource != LibrarySourceFilter.All)
     private fun browse() = !phoneRecent() && !scopedList()
+    private fun offlineForCurrentFilter() = authorized && displayedFilter == filter() && when {
+        selectedSource == LibrarySourceFilter.Phone -> false
+        scopedList() -> searchView.offline
+        else -> deniedOrigin == null && readState.offline()
+    }
 
     private fun selectSource(value: LibrarySourceFilter) {
         if (selectedSource == value) return
@@ -174,6 +184,17 @@ internal class LibraryCaptureView(
     private fun resetFilter() { pages = 0; restorePages = 1; anchor = null; refresh() }
     fun discardStaleSearchAccess(selection: CentralAccess.Selection?) {
         if (scopedList() && searchView.discardStaleAccess(selection)) renderSearch()
+        val current = selection?.let { it.server to it.generation }
+        if (session != null && (session != current || authorized && selection?.client == null)) {
+            retireBrowse()
+            session = null
+            authorized = false
+            verifiedConnection = null
+            searchView.clear()
+            files = emptyList()
+            rows.removeAllViews()
+            if (active && selection != null) refreshContent()
+        }
     }
 
     fun resume() {
@@ -182,7 +203,7 @@ internal class LibraryCaptureView(
         val current = CentralAccess.resolve(activity)
         when {
             session != (current.server to current.generation) || displayedFilter != filter() -> refreshContent()
-            revisionPending || phoneRecent() -> refreshContent(preserveVisible = true)
+            revisionPending || phoneRecent() || offlineForCurrentFilter() -> refreshContent(preserveVisible = true)
             !incrementalScheduled && hasPendingRecords() -> waitForRecordsVisibility()
         }
         discardStaleSearchAccess(current)
@@ -215,14 +236,17 @@ internal class LibraryCaptureView(
         }
     }
     fun updateSourceStatus() { sourceBar.updatePhone() }
-    fun connectionsChanged() { sourceBar.connectionsChanged() }
+    fun connectionsChanged(reconnect: Boolean) {
+        sourceBar.connectionsChanged()
+        // Fold recovery into the reconnect's nav read, even if the revision is unchanged.
+        if (reconnect && offlineForCurrentFilter()) revisionPending = true
+    }
     fun centralRevisions(library: String, sources: String, online: Boolean) {
         sourceBar.sourcesRevision(sources, online)
         val previous = libraryRevision
         libraryRevision = library
-        if (previous != null && previous != library && selectedSource != LibrarySourceFilter.Phone) {
-            if (active) refreshContent(preserveVisible = true) else revisionPending = true
-        }
+        if (previous != null && previous != library && selectedSource != LibrarySourceFilter.Phone) revisionPending = true
+        if (active && revisionPending) refreshContent(preserveVisible = true)
     }
     private fun hasPendingRecords() = pendingFullRefresh || pendingInsertions > 0
     private fun waitForRecordsVisibility() {
@@ -277,9 +301,10 @@ internal class LibraryCaptureView(
     private fun refreshContent(preserveVisible: Boolean = false) {
         val current = CentralAccess.resolve(activity)
         val identity = current.server to current.generation
-        val keep = preserveVisible && session == identity && displayedFilter == filter()
+        val changed = session != identity || authorized && current.client == null
+        val keep = preserveVisible && !changed && displayedFilter == filter()
         if (!keep) {
-            if (session != identity) {
+            if (changed) {
                 renderedRows.clear()
                 projection.clear()
                 sourceView.invalidate()
@@ -290,6 +315,7 @@ internal class LibraryCaptureView(
             if (!preserveVisible) finishRefresh()
         }
         session = identity
+        authorized = current.client != null
         displayedFilter = filter()
         revisionPending = false
         cancelIncremental()
@@ -340,7 +366,7 @@ internal class LibraryCaptureView(
         if (task.busy || !browse()) return
         val selection = CentralAccess.resolve(activity)
         val identity = selection.server to selection.generation
-        if (session != identity) { session = identity; projection.clear(); localCursor = null; remoteCursor = null; remoteBoundary = null; localMore = true; remoteMore = true; pages = 0 }
+        if (session != identity || authorized && selection.client == null) { refreshContent(); return }
         val generation = stamp; val readEpoch = readState.epoch
         val filter = source; val selectedDay = day; val bound = before
         val after = selectedDay.takeIf(String::isNotBlank)?.let { LocalDate.parse(it).atStartOfDay(ZoneId.systemDefault()).toInstant().toString() } ?: "1970-01-01T00:00:00Z"
@@ -358,7 +384,9 @@ internal class LibraryCaptureView(
         }) { result ->
             if (!browse()) return@start
             val current = CentralAccess.resolve(activity)
-            if (generation == stamp && identity == (current.server to current.generation)) {
+            if (generation == stamp && selection.client != null && current.client == null) {
+                discardStaleSearchAccess(current)
+            } else if (generation == stamp && identity == (current.server to current.generation)) {
                 result.onSuccess { loaded ->
                     val central = loaded.central
                     // Commit a replacement only after the new first page is available.
@@ -383,6 +411,9 @@ internal class LibraryCaptureView(
                         if (LibraryReadState.withdrawn(it)) {
                             deniedOrigin = selection.server; sourceView.clearRemote()
                             projection.clearCentral(selection.server); remoteCursor = null
+                        } else if (it is java.io.IOException) {
+                            projection.clearCentral(selection.server)
+                            remoteCursor = null
                         }
                         if (it is CentralFailure && it.status == 409 && nextRemote != null) { refreshPending = true; pages = 0; restorePages = 1 }
                         remoteMore = false
@@ -407,7 +438,7 @@ internal class LibraryCaptureView(
         if (task.busy) return
         val selection = CentralAccess.resolve(activity)
         val identity = selection.server to selection.generation
-        if (session != identity) { refresh(); return }
+        if (session != identity || authorized && selection.client == null) { refresh(); return }
         val generation = stamp; val readEpoch = readState.epoch
         val filter = source; val selectedDay = day
         val after = selectedDay.takeIf(String::isNotBlank)?.let { LocalDate.parse(it).atStartOfDay(ZoneId.systemDefault()).toInstant().toString() } ?: "1970-01-01T00:00:00Z"
@@ -422,7 +453,9 @@ internal class LibraryCaptureView(
         }) { result ->
             if (!browse()) return@start
             val current = CentralAccess.resolve(activity)
-            if (generation == stamp && identity == (current.server to current.generation)) {
+            if (generation == stamp && selection.client != null && current.client == null) {
+                discardStaleSearchAccess(current)
+            } else if (generation == stamp && identity == (current.server to current.generation)) {
                 result.onSuccess { loaded ->
                     if (loaded.needsFullRefresh) { refreshPending = true; return@onSuccess }
                     val remotePage = loaded.central?.getOrNull()
@@ -688,5 +721,9 @@ internal class LibraryCaptureView(
         } }
         if (!keep) anchor = null
     }
-    fun close() { pause(); cancelIncremental(); stamp++; task.close(); sourceView.close(); searchView.close(); phoneFeed.close(); sourceBar.close() }
+    fun close() {
+        stopObservingConnection()
+        uiHandler.removeCallbacks(checkConnection)
+        pause(); cancelIncremental(); stamp++; task.close(); sourceView.close(); searchView.close(); phoneFeed.close(); sourceBar.close()
+    }
 }

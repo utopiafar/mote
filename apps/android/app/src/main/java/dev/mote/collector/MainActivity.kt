@@ -115,7 +115,7 @@ class MainActivity : MoteActivity() {
     private val badgeDeadline = Runnable { refreshBadges(force = true) }
     private val badgeEvents = ForegroundEvents { update ->
         if (update.affects("plugin-builds")) pagesRequested = true
-        if (update.affects("connections")) libraryView?.connectionsChanged()
+        if (update.affects("connections")) libraryView?.connectionsChanged(update.reconnect)
         if (currentPage == Page.SERVICES && update.affects("connections", "plugin-builds")) {
             servicesSection?.load()
         }

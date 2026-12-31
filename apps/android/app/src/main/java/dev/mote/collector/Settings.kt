@@ -5,6 +5,7 @@ import android.os.Build
 import java.util.UUID
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mote.collector.meeting.meetingRecordings
+import dev.mote.collector.plugins.NativeAskPlugin
 
 data class CollectorConfig(
     val uiPageMode: String = "ui_preferred", val uiPageRules: String = "[]",
@@ -268,6 +269,8 @@ class Settings(private val context: Context) {
             throw SettingsWriteFailure()
         }
         /* Configuration is committed as one snapshot; status counters are never rolled back. */
+        val priorGeneration = previous["connectionGeneration"] as? String
+        if (priorGeneration != null && priorGeneration != generation) NativeAskPlugin.retireCaptures(context, priorGeneration)
     }
     fun rejectCredential(url: String, token: String) = synchronized(Settings::class.java) {
         val current = read()
@@ -276,7 +279,9 @@ class Settings(private val context: Context) {
         if (url.startsWith("${origin}api/")) signOut()
     }
     fun signOut() = synchronized(Settings::class.java) {
+        val priorGeneration = prefs.getString("connectionGeneration", null)
         if (!prefs.edit().putBoolean("authSignedOut", true).putString("connectionGeneration", UUID.randomUUID().toString()).commit()) throw SettingsWriteFailure()
+        if (priorGeneration != null) NativeAskPlugin.retireCaptures(context, priorGeneration)
     }
     fun centralEndpoint(): String = prefs.getString("centralEndpoint", "")!!
     fun saveConnection(server: String, token: String, deviceName: String, debugHttp: Boolean) = synchronized(Settings::class.java) {
@@ -298,6 +303,14 @@ class Settings(private val context: Context) {
         prefs.getString("connectionGeneration", null) ?: UUID.randomUUID().toString().also {
             if (!prefs.edit().putString("connectionGeneration", it).commit()) throw SettingsWriteFailure()
         }
+    }
+    /** React to a committed login change even if a read is blocked, or this tab is hidden. */
+    internal fun observeConnection(onChange: () -> Unit): () -> Unit {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == null || key == "connectionGeneration") onChange()
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        return { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }
     // Only the admission fields can invalidate an in-flight transfer. Do not copy prefs.all,
     // rebuild policy objects or decrypt credentials at each request-body or response chunk.

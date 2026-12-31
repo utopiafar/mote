@@ -122,6 +122,12 @@ internal class RecordDraftStore(private val directory: File, private val cipher:
         return records.keys().asSequence().filter { records.getJSONObject(it).getJSONArray("attachments").length() > 0 }.toSet()
     }
     @Synchronized fun record(id: String): JSONObject? = state().getJSONObject("records").optJSONObject(id)?.let { JSONObject(it.toString()) }
+    /** Decrypt the journal once for the receipt index, without loading attachment bytes. */
+    @Synchronized fun records(ids: List<String>): Map<String, JSONObject> {
+        if (ids.isEmpty()) return emptyMap()
+        val records = state().getJSONObject("records")
+        return ids.mapNotNull { id -> records.optJSONObject(id)?.let { id to it } }.toMap()
+    }
     /** Prepared drafts, attachments and quote presentations remain held by their existing journal. */
     @Synchronized fun requireReleasable(id: String) {
         val value = state()

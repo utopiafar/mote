@@ -70,6 +70,9 @@ export type MatterTaskView={id:string;state:OperationState;revision:number;updat
 export type MatterAuthority={
   currentEvidence(ids:readonly string[]):readonly MatterEvidenceView[]|Promise<readonly MatterEvidenceView[]>;
   currentTask(id:string):MatterTaskView|undefined|Promise<MatterTaskView|undefined>;
+  /** Workbench commands depend on the displayed links surviving the wait
+   * for the writer lock. Direct owner edits can still manage expired links. */
+  assertLinkedEvidenceCurrent?(matter:Pick<Matter,'scope'|'evidenceIds'>):Promise<void>;
 };
 export type MatterCoverage='complete'|'partial';
 /** `matter.taskIds`/`evidenceIds` are saved owner configuration. Render
@@ -108,6 +111,11 @@ export class AssistantMatters {
       await lockEvidence(tx,['assistant:matters']);
       return await run();
     });
+  }
+  private async finishWrite(id:string):Promise<Matter>{
+    // Even a link-only change advances the revision carried by workbench commands.
+    await bumpProjectionRevision(this.store.db,ASSISTANT_REVISION);
+    return this.get(id);
   }
   private async row(id:string):Promise<MatterRow>{
     const row=await this.store.db.get('SELECT * FROM assistant_matters WHERE id=$1',[id]) as MatterRow|undefined;
@@ -195,7 +203,7 @@ export class AssistantMatters {
     const command=matterCommandSchema.parse(raw);
     if(command.type==='create')return await this.create(command,authority);
     if(command.type==='edit')return await this.edit(command,authority);
-    return await this.transition(command);
+    return await this.transition(command,authority);
   }
 
   /** Attach a newly accepted task without deleting older links whose evidence
@@ -213,7 +221,7 @@ export class AssistantMatters {
       const at=this.now(),nextRevision=row.revision+1;
       const changed=await this.store.db.run('UPDATE assistant_matters SET json=$1,revision=$2,updated_at=$3 WHERE id=$4 AND revision=$5',[this.encode(payload),nextRevision,at,id,row.revision]);
       if(!changed.changes)throw new StoreError('Matter changed; reload before continuing',409);
-      return await this.get(id);
+      return await this.finishWrite(id);
     });
   }
 
@@ -227,7 +235,7 @@ export class AssistantMatters {
       await this.checkLinks(payload,authority);
       const id=randomUUID(),at=this.now();
       await this.store.db.run('INSERT INTO assistant_matters(id,created_at,updated_at,archived_at,state,revision,request_id,request_hash,json) VALUES($1,$2,$3,NULL,$4,$5,$6,$7,$8)',[id,at,at,'active',1,command.requestId,hash,this.encode(payload)]);
-      return await this.get(id);
+      return await this.finishWrite(id);
     });
   }
 
@@ -247,29 +255,28 @@ export class AssistantMatters {
       // A typed edit must change an actual value, not merely repeat one. This
       // keeps no-op saves from consuming a revision and causing false conflicts.
       if(isDeepStrictEqual(payload,current))throw new StoreError('Matter edit did not change any field');
+      await authority.assertLinkedEvidenceCurrent?.(payload);
       const at=this.now(),nextRevision=row.revision+1;
       const changed=await this.store.db.run('UPDATE assistant_matters SET json=$1,revision=$2,updated_at=$3 WHERE id=$4 AND revision=$5',[this.encode(payload),nextRevision,at,command.matterId,row.revision]);
       if(!changed.changes)throw new StoreError('Matter changed; reload before continuing',409);
-      // Linked reminders are visible only while the active matter has the same scope.
-      if(!isDeepStrictEqual(payload.scope,current.scope))await bumpProjectionRevision(this.store.db,ASSISTANT_REVISION);
-      return await this.get(command.matterId);
+      return await this.finishWrite(command.matterId);
     });
   }
 
-  private async transition(command:Extract<MatterCommand,{type:'pause'|'resume'|'archive'}>):Promise<Matter>{
+  private async transition(command:Extract<MatterCommand,{type:'pause'|'resume'|'archive'}>,authority:MatterAuthority):Promise<Matter>{
     return await this.transaction(async ()=>{
       const row=await this.current(command.matterId,command.expectedRevision);
       if(row.state==='archived')throw new StoreError('Archived matters cannot change state',409);
       if(command.type==='pause'&&row.state!=='active')throw new StoreError('Only an active matter can be paused',409);
       if(command.type==='resume'&&row.state!=='paused')throw new StoreError('Only a paused matter can be resumed',409);
       const state:MatterState=command.type==='pause'?'paused':command.type==='resume'?'active':'archived';
-      const at=this.now(),nextRevision=row.revision+1;
       const current=this.payload(row),payload=matterPayloadSchema.parse({...current,
         ...(command.correction!==undefined?{correction:command.correction}:{})});
+      await authority.assertLinkedEvidenceCurrent?.(payload);
+      const at=this.now(),nextRevision=row.revision+1;
       const changed=await this.store.db.run('UPDATE assistant_matters SET json=$1,state=$2,revision=$3,updated_at=$4,archived_at=$5 WHERE id=$6 AND revision=$7',[this.encode(payload),state,nextRevision,at,state==='archived'?at:row.archived_at,command.matterId,row.revision]);
       if(!changed.changes)throw new StoreError('Matter changed; reload before continuing',409);
-      await bumpProjectionRevision(this.store.db,ASSISTANT_REVISION);
-      return await this.get(command.matterId);
+      return await this.finishWrite(command.matterId);
     });
   }
 }
