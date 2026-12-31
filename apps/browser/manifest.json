@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "__MSG_productName__",
+  "description": "__MSG_description__",
+  "default_locale": "en",
+  "version": "1.0.0",
+  "minimum_chrome_version": "120",
+  "incognito": "not_allowed",
+  "permissions": ["storage", "scripting", "alarms", "activeTab"],
+  "optional_host_permissions": ["https://*/*", "http://*/*"],
+  "background": {"service_worker": "worker.js", "type": "module"},
+  "action": {"default_title": "__MSG_productName__", "default_popup": "popup.html"},
+  "icons": {"16": "icon16.png", "48": "icon48.png", "128": "icon128.png"},
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'none'"
+  }
+}

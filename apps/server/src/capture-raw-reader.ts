@@ -1,7 +1,7 @@
 import {sourceRevisionHash} from './sources.js';
 import {parseRawPageCursor,encodeRawPageCursor} from './raw-page-cursor.js';
 import {createHash} from 'node:crypto';
-import {sourceItemSchema,type CaptureRecord,type SourceItem,type SourceItemRecord} from '@mote/shared';
+import {sourceItemSchema,sourceRevisionFields,type CaptureRecord,type SourceItem,type SourceItemRecord} from '@mote/shared';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import {MAX_RAW_PAGE_ITEMS,MAX_RAW_READ_BYTES} from './raw-reader.js';
 import type {RawCollectionRef,RawPageRequest,RawPageResult,RawReadRequest,RawReadResult,RawReader,RawRef} from './raw-reader.js';
@@ -50,15 +50,16 @@ export class CaptureRawReader implements RawReader {
     try{return await check()===true;}catch{return false;}
   }
   private async sourceExists(sourceId:string){
-    return Boolean(await this.store.db.get("SELECT FROM sources WHERE id=$1 AND enabled AND config_json->>'id' IS NOT NULL",[sourceId]));
+    return Boolean(await this.store.db.get("SELECT FROM sources WHERE id=$1 AND enabled AND NOT excluded AND config_json->>'id' IS NOT NULL",[sourceId]));
   }
   private readonly heads=`SELECT h.item_id source_id,h.revision external_id,h.content_text capture_id,h.updated_at observed_at,
     v.metadata_json->>'revision' revision,v.metadata_json->>'hash' hash,c.payload_json AS capture,c.created_at received_at
     FROM connector_sync_state h JOIN connector_sync_state v ON v.kind='source_version'
       AND v.item_id=h.item_id AND v.revision=h.revision AND v.content_text=h.content_text
     JOIN items c ON c.id=h.content_text AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL AND NOT c.privacy_excluded
-    JOIN sources s ON s.id=h.item_id AND s.enabled AND s.config_json->>'id' IS NOT NULL
-    WHERE h.kind='source_head' AND h.current`;
+    JOIN sources s ON s.id=h.item_id AND s.enabled AND NOT s.excluded AND s.config_json->>'id' IS NOT NULL
+    WHERE h.kind='source_head' AND h.current AND c.source_id=s.id
+      AND (s.config_json->>'retention' IS DISTINCT FROM 'reference' OR c.payload_json#>>'{provenance,layer}'='reference')`;
   private async currentByItem(sourceId:string,externalId:string){
     return await this.store.db.get<CurrentRow>(this.heads+' AND h.item_id=$1 AND h.revision=$2',[sourceId,externalId]);
   }
@@ -74,9 +75,7 @@ export class CaptureRawReader implements RawReader {
   private record(row:CurrentRow,capture=row.capture):SourceItemRecord|undefined {
     const p=capture.provenance;
     if(!p||p.sourceId!==row.source_id||p.externalId!==row.external_id||p.revision!==row.revision||capture.id!==row.capture_id||p.deleted||Date.parse(capture.capturedAt)!==row.observed_at.getTime())return;
-    const parsed=sourceItemSchema.safeParse({externalId:p.externalId,revision:p.revision,observedAt:capture.capturedAt,
-      modifiedAt:p.modifiedAt,title:capture.windowTitle,text:p.layer==='reference'?'':capture.ocrText,uri:p.uri,kind:capture.source,
-      layer:p.layer,calendar:p.calendar,mimeType:p.mimeType,deleted:p.deleted,metadata:p.metadata,document:p.document});
+    const parsed=sourceItemSchema.safeParse(sourceRevisionFields(capture,p));
     if(!parsed.success)return;
     if(sourceRevisionHash(parsed.data)!==row.hash)return;
     return {...parsed.data,sourceId:row.source_id,captureId:row.capture_id,receivedAt:row.received_at.toISOString(),current:true};

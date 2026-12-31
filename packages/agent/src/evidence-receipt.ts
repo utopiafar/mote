@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto';
 import {
   ambientContextSchema,
   attributionContextSchema,
+  browserEvidenceSchema,
   documentSchema,
   fileEvidenceSchema,
   fileViewSchema,
@@ -29,6 +30,9 @@ export function projectEvidence(record: ContextRecord, offset = 0, length = 600,
   const intervalStart = duration ? new Date(Date.parse(record.capturedAt) - duration).toISOString() : undefined;
   const metadata = recordMetadataSchema.safeParse(record.metadata);
   const sourceMetadata = sourceMetadataSchema.safeParse((record.provenance as Record<string, unknown> | undefined)?.metadata);
+  const provenance=record.provenance as {providerMeta?:{browser?:unknown}}|undefined;
+  const browser=provenance?.providerMeta?.browser??(record.browserOrigin as {evidence?:unknown}|undefined)?.evidence;
+  const observation=browser===undefined?undefined:browserEvidenceSchema.safeParse(browser);
   const document = documentSchema.safeParse((record.provenance as Record<string, unknown> | undefined)?.document);
   const deliveredDocument=document.success?{
     ...document.data,
@@ -44,6 +48,9 @@ export function projectEvidence(record: ContextRecord, offset = 0, length = 600,
     ...(stateSeriesSchema.safeParse(record.stateSeries).success?{stateSeries:stateSeriesSchema.parse(record.stateSeries)}:{}),
     evidenceFingerprint:createHash('sha256').update(JSON.stringify([text,record.provenance,record.fileEvidence,...(attribution.success&&hasMeaningfulAttribution(attribution.data)?[attribution.data]:[])])).digest('hex'),
     ...(attribution.success?{attributionContext:attribution.data}:{}),
+    ...(observation?.success?{browserObservation:{kind:observation.data.kind,
+      ...(observation.data.kind==='message'?{observedRole:observation.data.role,roleBasis:'unverified_page_label'}:{}),
+      establishesOwnerDecision:false}}:{}),
     ...(ambient.success&&isNonEmptyAmbientContext(ambient.data)?{ambientContext:ambient.data}:{}),
     ...(record.retrieval?{retrieval:record.retrieval}:{}),
     estimatedReadCharacters:text.length,

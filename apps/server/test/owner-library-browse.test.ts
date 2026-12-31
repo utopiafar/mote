@@ -123,14 +123,27 @@ test('browse source ordering normalizes ISO offsets and equivalent millisecond t
 });
 
 function observeBrowse(f:Awaited<ReturnType<typeof fixture>>){
- const reads={preflight:0,exact:0,exactShapes:new Set<string>(),perItemVisibility:0,facets:0},db=f.node.store.db,query=db.query.bind(db),list=f.node.materials.list.bind(f.node.materials),catalog=f.node.materials.catalog.facets.bind(f.node.materials.catalog);
- // PostgreSQL returns exact replacement pins in the preflight itself.
- // Count every round trip and distinct parameterized shape that returned pins.
+ const reads={preflight:0,exact:0,exactShapes:new Set<string>(),feed:0,feedShapes:new Set<string>(),perItemVisibility:0,facets:0},db=f.node.store.db,query=db.query.bind(db),list=f.node.materials.list.bind(f.node.materials),catalog=f.node.materials.catalog.facets.bind(f.node.materials.catalog);
+ // Both queries reference member_count and m.target_id. The feed applies a
+ // correlated visibility predicate inside its ordered Material page. Only
+ // noteReplacements selects capture refs, source revisions and anchor pins.
  db.query=async <T>(sql:string,params?:readonly unknown[],name?:string)=>{
   const result=await query<T>(sql,params,name);
-  if(sql.includes("member_count")&&sql.includes('m.target_id')){
-   if(sql.includes('m.target_id=ANY($1::text[])')){
-    assert.ok(Array.isArray(params?.[0])&&params[0].length<=100);
+  const statement=sql.replace(/\s+/g,' ').toLowerCase();
+  const pins=statement.includes('as material_revision')&&statement.includes('m.target_id as ref')&&statement.includes('as anchor');
+  if(statement.includes("'mote.browser-conversation'")&&statement.includes('as sort_at')){
+   assert.ok(!pins&&statement.includes('as manifest')&&statement.includes('order by'));
+   const limit=/\blimit \$(\d+)\s*$/.exec(statement);
+   assert.ok(limit,'The feed must end in a bounded page query');
+   const bound=params?.[Number(limit[1])-1];
+   assert.ok(typeof bound==='number'&&bound<=101&&result.rows.length<=bound);
+   for(const row of result.rows)assert.ok(row&&typeof row==='object'&&'manifest' in row&&'sort_at' in row&&!('material_revision' in row));
+   reads.feed++;
+   reads.feedShapes.add(sql);
+  }else if(pins||statement.includes('member_count')&&statement.includes('m.target_id')){
+   if(pins&&statement.includes("'mote.note'")&&/m\.target_id\s*=\s*any\(\$1::text\[\]\)/.test(statement)){
+    assert.ok(Array.isArray(params?.[0])&&Array.isArray(params[1])&&params[0].length+params[1].length<=100);
+    for(const row of result.rows)assert.ok(row&&typeof row==='object'&&'material_revision' in row&&'ref' in row&&'revision' in row&&'anchor' in row);
     reads.preflight++;
    }else reads.exact++;
    if(result.rows.length)reads.exactShapes.add(sql);
@@ -146,6 +159,7 @@ test('400 unrepresented notes use batch-bounded preflight without per-note repla
  const f=await fixture(t);for(let i=0;i<400;i++)await f.note(i);
  const reads=observeBrowse(f),page=await f.read({limit:'100'});assert.equal(page.items.length,100);assert.ok(page.items.every((item:any)=>item.entryType==='capture'));
  assert.equal(reads.exact,0,'No candidate has a possible replacement');assert.equal(reads.exactShapes.size,0,'No exact replacement pins fetched');assert.equal(reads.preflight,2,'101 candidates come from two batches of at most100');assert.equal(reads.perItemVisibility,0);
+ assert.equal(reads.feed,1,'One bounded material page even when there are no replacements');
 });
 
 test('400 notes with 390 exact replacements retain every entry, order, revision, cursor and facet with a single batched replacement query shape',async t=>{
@@ -156,6 +170,9 @@ test('400 notes with 390 exact replacements retain every entry, order, revision,
  assert.deepEqual(await f.read({limit:'100'}),first,'A cache hit preserves the complete first page including its signed cursor');
  const seen:any[]=[];let page=first;do{seen.push(...page.items.map(({ref,contentAt}:any)=>({ref,contentAt})));assert.equal(page.revision,first.revision);assert.deepEqual(page.types,first.types);assert.deepEqual(page.sources,first.sources);assert.equal(page.sourcesTruncated,first.sourcesTruncated);if(!page.nextCursor)break;page=await f.read({limit:'100',cursor:page.nextCursor});}while(true);
  assert.deepEqual(seen,expected);assert.equal(new Set(seen.map(item=>item.ref)).size,400);assert.equal(reads.exactShapes.size,1);assert.equal(reads.exact,0);assert.ok(reads.perItemVisibility>=390,'Every possible exact replacement still checks live visibility');assert.equal(reads.facets,1);
+ assert.equal(reads.feed,5,'One feed statement per page, including the repeated first page');
+ assert.equal(reads.feedShapes.size,2,'Initial and keyset pages only');
+ assert.ok(reads.preflight<=2*4+3,'Four capture batches per initial read, then at most one material batch per remaining page');
 });
 
 test('version mismatches, duplicate members and query-invisible replacements never hide an original note',async t=>{

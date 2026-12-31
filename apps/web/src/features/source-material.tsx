@@ -8,10 +8,14 @@ import {useResource} from '../useResource';
 import type {ViewEntry,ViewProps} from './types';
 import { Loading } from '../Loading';
 type Position={block:number;offset:number};
-type Item={blockId:string;type:'text'|'source'|'asset'|'raw';text:string;offset:number;total:number;continued:boolean;speaker?:string;confirmedName?:string;speakerSource?:'confirmed'|'provider'|'diarized';speakerUncertain?:boolean;capturedAt?:string;recordedAt?:string;occurredAt?:string;appName?:string;sourceRef?:string;sourceType?:string;referenceOnly?:boolean;startMs?:number;endMs?:number;mimeType?:string};
+type Item={locator?:{roleBasis?:string;observedRole?:string};blockId:string;type:'text'|'source'|'asset'|'raw';text:string;offset:number;total:number;continued:boolean;speaker?:string;confirmedName?:string;speakerSource?:'confirmed'|'provider'|'diarized';speakerUncertain?:boolean;capturedAt?:string;recordedAt?:string;occurredAt?:string;appName?:string;sourceRef?:string;sourceType?:string;referenceOnly?:boolean;startMs?:number;endMs?:number;mimeType?:string};
 type Page={material?:{coverage:{state:string}};items:Item[];next:Position|null};
 const diarizedSpeaker=/^SPEAKER_(?:\d+|UNKNOWN)$/;
 function formatSpeakerMeta(item:Item):string{
+  if(item.locator?.roleBasis==='unverified_page_label'){
+    if(item.locator.observedRole==='assistant')return moteText('页面标注为助手，身份未经核实');
+    if(item.locator.observedRole==='user')return moteText('页面标注为用户，身份未经核实');
+  }
   if(item.confirmedName)return moteText('已确认说话人：{0}',item.confirmedName);
   if(!item.speaker)return '';
   if(item.speakerSource==='diarized'||(!item.speakerSource&&diarizedSpeaker.test(item.speaker))){

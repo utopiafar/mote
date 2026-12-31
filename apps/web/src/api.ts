@@ -58,6 +58,7 @@ export interface Capture {
   stateSeries?: CaptureRecord['stateSeries'];
   metadata?: RecordMetadata;
   provenance?: CaptureRecord['provenance'];
+  browserOrigin?: CaptureRecord['browserOrigin'];
   indexingStatus: string;
   summary?: string;
   mood?: string;

@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { boundedJsonRecordSchema, eventTimeBases, eventTimePrecisions } from './event-time.js';
+import { eventTimeBases, eventTimePrecisions } from './event-time.js';
+import { isBrowserEvidenceUrl, sourceProviderMetadataSchema } from './browser-evidence.js';
 import { platformSchema, sourceIdSchema } from './sources.js';
 
 const timestamp = z.string().max(64).datetime({ offset: true });
@@ -128,7 +129,15 @@ export const canonicalIngestEnvelopeSchema = z.object({
   conversation: ingestConversationPayloadSchema.optional(),
   blob: ingestBlobPayloadSchema.optional(),
   /** Bounded vendor/plugin extension metadata (depth <= 8, <= 32KB). */
-  providerMeta: boundedJsonRecordSchema.optional(),
-}).strict();
+  providerMeta: sourceProviderMetadataSchema.optional(),
+}).strict().superRefine((value,ctx)=>{
+  const browser=value.providerMeta?.browser;
+  if(browser&&(value.platform!=='import'||value.sourceKind!=='custom'||value.modality!=='event'||
+      value.event?.kind!==(browser.kind==='message'?'message':'event')||value.deleted||
+      !isBrowserEvidenceUrl(value.uri)||!value.text.trim()||value.title.length>500||value.participants?.length||
+      (value.ownerRole&&value.ownerRole!=='unknown')||value.conversation||value.document||value.blob||value.summary||
+      value.semanticFingerprint||value.mimeType||value.modifiedAt||value.occurredAt||value.event?.start||value.event?.end))
+    ctx.addIssue({code:'custom',message:'Browser observations cannot declare participants or owner attribution'});
+});
 export type CanonicalIngestEnvelope = z.infer<typeof canonicalIngestEnvelopeSchema>;
 export type CanonicalIngestEnvelopeInput = z.input<typeof canonicalIngestEnvelopeSchema>;

@@ -130,6 +130,13 @@ function evidence(embedding: string) {
   CREATE INDEX IF NOT EXISTS items_occurred ON items (occurred_at DESC, id DESC) WHERE deleted_at IS NULL;
   CREATE INDEX IF NOT EXISTS items_kind_time ON items (kind, occurred_at DESC, id DESC) WHERE deleted_at IS NULL;
   CREATE INDEX IF NOT EXISTS items_source_ext ON items (source_id, external_id, revision) WHERE source_id IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS items_browser_session ON items (source_id,(provider_meta_json#>>'{browser,sessionId}'),context_at,id)
+    WHERE deleted_at IS NULL AND provider_meta_json#>>'{browser,kind}'='message';
+  CREATE INDEX IF NOT EXISTS items_browser_reading ON items (source_id,
+    md5(coalesce(nullif(lower(regexp_replace(btrim(title),'[[:space:]]+',' ','g')),''),uri)),context_at DESC,id DESC)
+    WHERE deleted_at IS NULL AND provider_meta_json#>>'{browser,kind}' IN ('article','answer');
+  CREATE INDEX IF NOT EXISTS items_browser_overlap ON items (context_at DESC,id DESC)
+    WHERE deleted_at IS NULL AND provider_meta_json#>>'{browser,kind}' IN ('article','answer');
   CREATE INDEX IF NOT EXISTS items_device_time ON items (device_id, context_at DESC, id DESC) WHERE deleted_at IS NULL;
   CREATE INDEX IF NOT EXISTS items_app_time ON items (app_id, occurred_at DESC) WHERE app_id IS NOT NULL;
   CREATE INDEX IF NOT EXISTS items_asset ON items (asset_hash) WHERE asset_hash IS NOT NULL;

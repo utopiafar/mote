@@ -32,7 +32,7 @@ export class OwnerLibraryBrowse {
   let position:Position={materialDone:Boolean(query.origin),notesDone:Boolean(query.sourceId||query.kind||query.type&&query.type!=='note')};
   if(cursor){const sealed=this.materials.catalog.openPosition(cursor);if(sealed.scope!==scope||sealed.generation!==generation)throw new StoreError('Library cursor changed; restart browsing',409);try{position=positionSchema.parse(JSON.parse(sealed.inner));}catch{throw new StoreError('Invalid library cursor',400);}}
   const count=query.limit+1;
-  const materialPage=position.materialDone?{items:[],nextCursor:null}:await this.materials.list({...filter,cursor:position.material,limit:Math.min(100,count),order:'source'});
+  const materialPage=position.materialDone?{items:[],nextCursor:null}:await this.materials.list({...filter,cursor:position.material,limit:Math.min(100,count),order:'source',browserFeed:true});
   const materialEntries=materialPage.items.map(material=>({entryType:'material' as const,ref:material.ref,contentAt:materialTime(material),material}));
   const originals=new Map<string,NoteOriginal>();
   const scopeFilter={deviceId:query.deviceId,sourceId:query.sourceId,after:query.after,before:query.before};

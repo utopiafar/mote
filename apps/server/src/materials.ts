@@ -6,11 +6,12 @@ import {AsyncLocalStorage} from 'node:async_hooks';
 import {lockEvidence,removeArtifacts,PgParams,substringPattern} from './pg-evidence.js';
 import {MaterialCatalog} from './material-catalog.js';
 import {archiveSourceVisibleSql} from './file-access.js';
+import {browserFeedPredicate,browserOrigins,preferBrowserReading} from './browser-evidence-storage.js';
 import {materialBlockId,materialBlockVersionId,materialEvidenceId,materialHeadId,materialPayloadId,materialRevOwnerId,materialRevisionId,MATERIAL_ANCHOR_OWNER,MATERIAL_ANCHOR_ROLE,MATERIAL_REV_OWNER} from './unified-storage.js';
 import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextMetadata,documentSchema,attributionContextSchema,ownerRelationSchema,sourceContextPins,sourceOwnerAccountSchema,unknownAttributionContext,type AttributionContext,type ItemAnnotationEntry,type OwnerRelation,type CaptureRecord,type SourceContextEntry} from '@mote/shared';
 import {createHash} from 'node:crypto';
 import {z} from 'zod';
-import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
+import {StoreError,type EvidenceStore as Store,type Range} from './evidence-store.js';
 import {materialDependencyStatus,materialRequirementsSchema,type MaterialInputPin} from './material-readiness.js';
 import {materialIndexRuntime,type MaterialIndexRuntime,type MaterialIndexStatus} from './material-index.js';
 import type {ExecutionEngine} from './execution-engine.js';
@@ -911,9 +912,12 @@ export class MaterialStore {
     const blocks=new Map([...snapshots,...codingRows].map(row=>[row.id,row]));
     const readable=await this.readableRefs([...materials.values()].flatMap(value=>value?[value.material]:[]),includeRetired);
     for(const [id,entry] of selected)if(!readable.has(entry.material.ref))selected.delete(id);
+    const origins=await browserOrigins(db,[...selected].flatMap(([id,{material,anchor}])=>
+      (material.kind==='mote.browser-conversation'||(['mote.message','mote.event'].includes(material.kind)&&anchor.block_id.startsWith('source-record')))?[id]:[]));
     return ids.flatMap(id=>{
     const entry=selected.get(id),block=blocks.get(id);if(!entry||!block)return [];
-    const {anchor,material}=entry;
+    const {anchor,material}=entry,origin=origins.get(id);
+    if(origin===null||material.kind==='mote.browser-conversation'&&!origin)return [];
     const context=block.evidence_context===null?undefined:materialEvidenceContextSchema.parse(JSON.parse(block.evidence_context));
     const coding=material.origin.provider&&material.origin.projectKey&&material.origin.sessionId;
     const at=context?.observedAt??material.createdAt;
@@ -922,7 +926,7 @@ export class MaterialStore {
     const document=context?.document??{timeBasis:'unknown',contentRole:'other'};
     // Transcript timestamps participate in withinEvidenceScope even for a metadata read.
     const messages=coding&&block.locator?codingMessages(JSON.parse(block.locator)):[];
-    return [{id,attributionContext:material.attributionContext??unknownAttributionContext(),deviceId:material.origin.deviceId??material.origin.sourceId,deviceName:'Material',platform:'import',capturedAt:at,receivedAt:material.createdAt,durationMs:0,source:'message',appId:'mote.material',appName:material.title,windowTitle:material.title,ocrText:metadataOnly?'':block.text,indexingStatus:'indexed',privacy:{excluded:false,redacted:false,mode:'none'},provenance:{sourceId:material.origin.sourceId,externalId:material.id,revision:material.revision,layer:'snapshot',deleted:false,uri:material.ref+'#'+anchor.block_id,document:{...document,...(messages.length?{codingMessages:messages}:{}),...(coding?{coding:{version:1,provider:material.origin.provider,projectKey:material.origin.projectKey,projectName:material.origin.projectName,projectIdentity:material.origin.projectIdentity,cwd:material.origin.cwd,repositoryKey:material.origin.repositoryKey,branch:material.origin.branch,sessionId:material.origin.sessionId,eventId:anchor.block_id,role:'transcript',part:0,parts:1}}:{})}}} as CaptureRecord];
+    return [{id,...(origin?{browserOrigin:origin}:{}),attributionContext:material.attributionContext??unknownAttributionContext(),deviceId:material.origin.deviceId??material.origin.sourceId,deviceName:'Material',platform:'import',capturedAt:at,receivedAt:material.createdAt,durationMs:0,source:'message',appId:'mote.material',appName:material.title,windowTitle:material.title,ocrText:metadataOnly?'':block.text,indexingStatus:'indexed',privacy:{excluded:false,redacted:false,mode:'none'},provenance:{sourceId:material.origin.sourceId,externalId:material.id,revision:material.revision,layer:'snapshot',deleted:false,uri:material.ref+'#'+anchor.block_id,document:{...document,...(messages.length?{codingMessages:messages}:{}),...(coding?{coding:{version:1,provider:material.origin.provider,projectKey:material.origin.projectKey,projectName:material.origin.projectName,projectIdentity:material.origin.projectIdentity,cwd:material.origin.cwd,repositoryKey:material.origin.repositoryKey,branch:material.origin.branch,sessionId:material.origin.sessionId,eventId:anchor.block_id,role:'transcript',part:0,parts:1}}:{})}}} as CaptureRecord];
   });}
   private currentEvidenceRow(id:string){return this.store.db.get<CurrentEvidenceRow>(currentEvidenceSelection,[[id]]);}
   async isCurrentEvidence(id:string){return Boolean(await this.currentEvidenceRow(id));}
@@ -1367,18 +1371,23 @@ export class MaterialStore {
     });
   }
 
-  async list(args:{id?:string;sourceIds?:readonly string[];sourceId?:string;kind?:string;type?:LibraryMaterialType;deviceId?:string;after?:string;before?:string;limit?:number;cursor?:string;query?:string;order?:'source'|'library'}={}):Promise<MaterialPage> {
+  async list(args:{browserFeed?:boolean;id?:string;sourceIds?:readonly string[];sourceId?:string;kind?:string;type?:LibraryMaterialType;deviceId?:string;after?:string;before?:string;limit?:number;cursor?:string;query?:string;order?:'source'|'library'}={}):Promise<MaterialPage> {
     const limit=args.limit??30;if(!Number.isInteger(limit)||limit<1||limit>100)throw new StoreError('Invalid material page size');
     const params=new PgParams();
     const clauses=["h.kind='material_head'",'h.current',archiveSourceVisibleSql('h.content_text'),"(h.metadata_json->>'sequence')::int>=coalesce((h.metadata_json->>'min_visible_sequence')::int,1)"];
     if(args.sourceIds!==undefined)clauses.push(`h.content_text=ANY(${params.bind(args.sourceIds)}::text[])`);
     const terms=args.query?.trim().split(/\s+/).filter(Boolean);
-    if(terms?.length)clauses.push(`EXISTS(SELECT 1 FROM material_state s WHERE s.item_id=h.item_id AND s.revision=h.revision
-      AND s.kind='material_searchable' AND s.current AND ${terms.map(term=>`s.content_text ILIKE ${params.bind(substringPattern(term))}`).join(' AND ')})`);
+    const matched=terms?.length?`EXISTS(SELECT 1 FROM material_state s WHERE s.item_id=h.item_id AND s.revision=h.revision
+      AND s.kind='material_searchable' AND s.current AND ${terms.map(term=>`s.content_text ILIKE ${params.bind(substringPattern(term))}`).join(' AND ')})`:undefined;
+    if(matched)clauses.push(matched);
     for(const [key,column] of [['sourceId','h.content_text'],['kind',"h.metadata_json->>'kind'"],['deviceId',"h.metadata_json->>'device_id'"]] as const)
       if(args[key])clauses.push(`${column}=${params.bind(args[key])}`);
     if(args.id)clauses.push(`h.id=${params.bind(materialHeadId(parseId(args.id)))}`);
     if(args.type)clauses.push(materialTypePredicate(args.type,params));
+    if(!args.id){
+      if(args.browserFeed)clauses.push(browserFeedPredicate(params,args,matched?.replaceAll('h.','g.')));
+      else clauses.push("h.metadata_json->>'kind' IS DISTINCT FROM 'mote.browser-conversation'");
+    }
     const lastAt="to_timestamp((h.metadata_json->>'last_epoch')::float8)",firstAt="to_timestamp((h.metadata_json->>'first_epoch')::float8)";
     const librarySort=`coalesce(${lastAt},h.updated_at)`;
     if(args.after)clauses.push(`${args.order==='library'?librarySort:lastAt}>=${params.bind(new Date(args.after).toISOString())}`);
@@ -1553,7 +1562,8 @@ export class MaterialStore {
   }
 
   /** Read a pinned revision through a bounded character window and at most 64 blocks. */
-  async read(ref:string,args:{offset?:number;length?:number}={}):Promise<MaterialReadPage> {
+  async read(ref:string,args:{offset?:number;length?:number}={},blockLimit=64):Promise<MaterialReadPage> {
+    if(!Number.isSafeInteger(blockLimit)||blockLimit<1||blockLimit>64)throw new StoreError('Invalid material block limit');
     const material=await this.get(ref);if(!material)throw new StoreError('Material not found',404);
     await this.assertDerivedRead(material);
     if(material.coverage.reason==='source_evidence_changed')throw new StoreError('Material source evidence changed; reconstruction is pending',409);
@@ -1565,11 +1575,11 @@ export class MaterialStore {
     const rows=await this.codingLayout(id,revision!)?await this.store.db.all(`SELECT ${readCols}
       FROM material_state b ${BLOCK_TEXT_JOIN}
       WHERE b.kind='material_block_version' AND b.item_id=$1 AND (b.metadata_json->>'from_sequence')::int<=$2 AND ((b.metadata_json->>'until_sequence') IS NULL OR (b.metadata_json->>'until_sequence')::int>$3)
-        AND CAST((b.metadata_json->>'end_offset') AS INTEGER)>$4 AND CAST((b.metadata_json->>'start_offset') AS INTEGER)<$5 ORDER BY CAST((b.metadata_json->>'idx') AS INTEGER) LIMIT 65`,[id,material.sequence,material.sequence,offset,end]) as BlockRow[]:
+        AND CAST((b.metadata_json->>'end_offset') AS INTEGER)>$4 AND CAST((b.metadata_json->>'start_offset') AS INTEGER)<$5 ORDER BY CAST((b.metadata_json->>'idx') AS INTEGER) LIMIT $6`,[id,material.sequence,material.sequence,offset,end,blockLimit+1]) as BlockRow[]:
       await this.store.db.all(`SELECT ${readCols}
       FROM material_state b ${BLOCK_TEXT_JOIN}
-      WHERE b.kind='material_block' AND b.item_id=$1 AND b.revision=$2 AND CAST((b.metadata_json->>'end_offset') AS INTEGER)>$3 AND CAST((b.metadata_json->>'start_offset') AS INTEGER)<$4 ORDER BY CAST((b.metadata_json->>'idx') AS INTEGER) LIMIT 65`,[id,revision!,offset,end]) as BlockRow[];
-    const selected=rows.slice(0,64),pageEnd=rows.length>64?Math.min(end,selected.at(-1)!.end_offset):end;
+      WHERE b.kind='material_block' AND b.item_id=$1 AND b.revision=$2 AND CAST((b.metadata_json->>'end_offset') AS INTEGER)>$3 AND CAST((b.metadata_json->>'start_offset') AS INTEGER)<$4 ORDER BY CAST((b.metadata_json->>'idx') AS INTEGER) LIMIT $5`,[id,revision!,offset,end,blockLimit+1]) as BlockRow[];
+    const selected=rows.slice(0,blockLimit),pageEnd=rows.length>blockLimit?Math.min(end,selected.at(-1)!.end_offset):end;
     let text='',cursor=offset;const spans:MaterialReadSpan[]=[];
     for(const row of selected){
       const start=Math.max(offset,row.start_offset);let stop=Math.min(pageEnd,row.end_offset);
@@ -1673,6 +1683,23 @@ export class MaterialStore {
     });
     await this.assertDelivery(material);
     return {material,blocks};
+  }
+
+  /** Compare the original members of the admitted search cards in one batch.
+   * A mixed segment or a frame with an image carries independent evidence. */
+  async mirroredDesktopRefs(materials:readonly MaterialRecord[],browserIds:readonly string[],scope:Range){
+    const hidden=new Set<string>();
+    if(!browserIds.length)return hidden;
+    const owners=new Map(materials.filter(m=>m.memberCount===1&&
+      (m.kind==='mote.screen-segment'||m.kind==='mote.capture-event')).map(m=>[materialRevOwnerId(m.id,m.revision),m.ref]));
+    if(!owners.size)return hidden;
+    const p=new PgParams(),preferred=preferBrowserReading(scope,p,{candidates:browserIds});
+    const rows=await this.store.db.all<{owner_id:string}>(`SELECT m.owner_id
+      FROM evidence_links m JOIN items i ON i.id=substr(m.target_id,9)
+      WHERE m.owner_type='${MATERIAL_REV_OWNER}' AND m.owner_id=ANY(${p.bind([...owners.keys()])}::text[])
+        AND m.target_type='capture' AND i.asset_hash IS NULL AND NOT ${preferred}`,p.values);
+    for(const row of rows)hidden.add(owners.get(row.owner_id)!);
+    return hidden;
   }
 
   async members(ref:string,args:{offset?:number;limit?:number}={}):Promise<MaterialMemberPage> {

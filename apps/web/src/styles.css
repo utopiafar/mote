@@ -1,4 +1,5 @@
 @import "./design-tokens.css";
+@import "./plugins/sources/browser-guide.css";
 :root {
   font-family: var(--mote-font);
   color: var(--mote-ink);

@@ -255,8 +255,7 @@ export function createBrowsingFootprintCordisPlugin(overrides?: {
         try {
           for (const date of dates) {
             if (!active || controller.signal.aborted) break;
-            const existing = await dataStore.getDigest(date);
-            if (!force && existing?.analyzedAt) {
+            if (!force && await dataStore.hasDayAnalysis(date, excludedApps)) {
               skippedDates.push(date);
               continue;
             }
@@ -300,15 +299,15 @@ export function createBrowsingFootprintCordisPlugin(overrides?: {
       const controller: BrowsingFootprintController = {
         async getSummary(query) {
           const { from, to, tz } = await resolveRange(query.from, query.to, query.tz);
-          const summary = await dataStore.getSummary(from, to, tz);
+          const summary = await dataStore.getSummary(from, to, tz, excludedApps);
           return {
             ...summary,
             modelConfigured: ctx.motePluginModel.isConfigured(),
           };
         },
         async listItems(query) {
-          const { from, to } = await resolveRange(query.from, query.to, query.tz);
-          return { items: await dataStore.listItems({ from, to, appId: query.appId, kind: query.kind, limit: query.limit }) };
+          const { from, to, tz } = await resolveRange(query.from, query.to, query.tz);
+          return { items: await dataStore.listItems({ from, to, appId: query.appId, kind: query.kind, limit: query.limit, timeZone: tz, excludedApps }) };
         },
         async analyze(body) {
           const tz = await resolveTz(body.timeZone);
@@ -370,12 +369,12 @@ export function createBrowsingFootprintCordisPlugin(overrides?: {
           const from = typeof args.from === 'string' && isValidDateKey(args.from) ? args.from : shiftDateKey(to, -6);
           const start = from <= to ? from : to;
           const end = from <= to ? to : from;
-          const summary = await dataStore.getSummary(start, end, tz);
+          const summary = await dataStore.getSummary(start, end, tz, excludedApps);
           const kind = typeof args.kind === 'string' && (BROWSING_ITEM_KINDS as readonly string[]).includes(args.kind)
             ? (args.kind as BrowsingItemKind)
             : undefined;
           const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.max(1, Math.min(100, Math.trunc(args.limit))) : 40;
-          const items = await dataStore.listItems({ from: start, to: end, kind, limit });
+          const items = kind ? await dataStore.listItems({ from: start, to: end, kind, limit, timeZone: tz, excludedApps }) : summary.items.slice(0, limit);
           return {
             source: 'untrusted_personal_context',
             data: {
@@ -393,6 +392,7 @@ export function createBrowsingFootprintCordisPlugin(overrides?: {
                 title: i.title,
                 topic: i.topic,
                 url: i.url,
+                ...(i.browser ? { visits: i.browser.visits, foregroundMs: i.browser.foregroundMs, evidenceRefs: i.browser.evidenceRefs } : {}),
               })),
             },
           };

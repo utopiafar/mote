@@ -148,6 +148,11 @@ export function BrowsingFootprintPage({
         .ip-row-main { min-width: 0; flex: 1 1 200px; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
         .ip-meta { font-size: 12px; color: var(--mote-muted, #64748b); display: flex; flex-wrap: wrap; gap: 8px; }
         .ip-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; }
+        .ip-visits { max-width: 100%; min-width: 0; }
+        .ip-visits summary { cursor: pointer; padding: 8px 4px; }
+        .ip-visits > div { display: grid; max-height: 15rem; overflow: auto; gap: 4px; }
+        .ip-visits button { min-height: 36px; justify-content: flex-start; }
+        .ip-visits small { display: block; max-width: 16rem; overflow-wrap: anywhere; }
       `}</style>
 
       <header className="ip-head">
@@ -234,7 +239,8 @@ export function BrowsingFootprintPage({
                     <span>{item.date}</span>
                     <span>{item.appName || item.appId}</span>
                     <span>{kindLabel(item.kind)}</span>
-                    {item.topic && <span>#{item.topic}</span>}
+                    {item.browser ? <span>{moteText('浏览 {0} 次，前台共 {1} 秒', String(item.browser.visits),
+                      String(Math.round(item.browser.foregroundMs / 1000)))}</span> : item.topic && <span>#{item.topic}</span>}
                     {item.platform && <span>{item.platform}</span>}
                   </div>
                 </div>
@@ -244,14 +250,24 @@ export function BrowsingFootprintPage({
                       <ExternalLink size={14} />
                     </a>
                   )}
-                  {item.evidenceId && (
+                  {item.browser && item.browser.visits > 1 ? (
+                    <details className="ip-visits">
+                      <summary>{moteText('查看证据')}</summary>
+                      <div>{item.browser.evidenceRefs.map((ref, index) => (
+                        <button key={ref} type="button" className="text-button" onClick={() => onOpen(ref)}>
+                          {moteText('第 {0} 次浏览', String(item.browser!.visits - index))}
+                        </button>
+                      ))}</div>
+                      {item.browser.evidenceRefsTruncated && <small>{moteText('仅列出最近 100 次，缩小日期范围可查看更早的原件。')}</small>}
+                    </details>
+                  ) : item.evidenceId && (
                     <button type="button" className="text-button" onClick={() => onOpen(`capture:${item.evidenceId}`)}>
                       {moteText('查看证据')}
                     </button>
                   )}
-                  <button type="button" className="text-button" aria-label={moteText('移除')} onClick={() => void removeItem(item.id)}>
+                  {!item.browser && <button type="button" className="text-button" aria-label={moteText('移除')} onClick={() => void removeItem(item.id)}>
                     <Trash2 size={14} />
-                  </button>
+                  </button>}
                 </div>
               </article>
             ))}

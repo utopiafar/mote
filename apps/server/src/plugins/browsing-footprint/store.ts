@@ -6,7 +6,7 @@ import {
   type BrowsingItemKind,
 } from '@mote/shared/browsing-footprint';
 import type { NormalizedFact } from '../../fact-stream.js';
-import { localDateKey, normalizeTimeZone } from '../insight-dates.js';
+import { localDateKey, localDayUtcBounds, normalizeTimeZone } from '../insight-dates.js';
 import type { MoteContextPort } from '../plugin-context-service.js';
 import type { PluginStorageOp, PluginStorageScope } from '../plugin-storage.js';
 import { yieldTurn } from '../../event-loop-yield.js';
@@ -94,6 +94,14 @@ function normalizeTopics(raw: unknown): string[] {
   return raw.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
 }
 
+function appExclusion(tokens: readonly string[] = []) {
+  const excluded = tokens.map(token => token.trim().toLowerCase()).filter(Boolean);
+  return (item: {appId: string; appName: string; url?: string | null}) => {
+    const identity = `${item.appId} ${item.appName} ${item.url ?? ''}`.toLowerCase();
+    return excluded.some(token => identity.includes(token));
+  };
+}
+
 export class BrowsingFootprintStore {
   constructor(
     private readonly storage: PluginStorageScope,
@@ -104,14 +112,17 @@ export class BrowsingFootprintStore {
     // Backed by host-managed `moteStorage`; no plugin-owned SQLite schema.
   }
 
-  private async visibleIds(ids: readonly string[]): Promise<Set<string>> {
+  private async visibleIds(
+    ids: readonly string[],
+    footprint?: Parameters<MoteContextPort['queryVisibleCaptures']>[0]['footprint'],
+  ): Promise<Set<string>> {
     const unique = [...new Set(ids)];
     const visible = new Set<string>();
     for (let i = 0; i < unique.length; i += 500) {
       const batch = unique.slice(i, i + 500);
       const rows = await this.context.queryVisibleCaptures({
         after: '0001-01-01T00:00:00.000Z', before: '9999-12-31T23:59:59.999Z',
-        ids: batch, limit: batch.length, includeText: false,
+        ids: batch, limit: batch.length, includeText: false, footprint,
       });
       for (const row of rows) visible.add(row.id);
     }
@@ -135,14 +146,14 @@ export class BrowsingFootprintStore {
       maxDated: 200,
       maxUndated: 4,
     });
-    const excluded = (options?.excludedApps ?? []).map(token => token.trim().toLowerCase()).filter(Boolean);
+    const excluded = appExclusion(options?.excludedApps);
+    // Analyze the independently permitted captures. Browser topics are a
+    // read-time preference and can disappear without changing these inputs.
+    const visible = await this.visibleIds([...dated, ...undated].map(fact => fact.id), { excludedApps: options?.excludedApps });
     return [...dated, ...undated].filter(fact => {
+      if (!visible.has(fact.id)) return false;
       if (!fact.text.trim() && !fact.url) return false;
-      if (excluded.length) {
-        const hay = `${fact.appId} ${fact.appName} ${fact.url ?? ''}`.toLowerCase();
-        if (excluded.some(token => hay.includes(token))) return false;
-      }
-      return true;
+      return !excluded(fact);
     });
   }
 
@@ -166,28 +177,13 @@ export class BrowsingFootprintStore {
     return oldItems.length;
   }
 
-  async getDigest(date: string): Promise<BrowsingDayDigest | null> {
+  async hasDayAnalysis(date: string, excludedApps?: readonly string[]): Promise<boolean> {
     const row = await this.storage.get<StoredDigest>(date, NS_DIGESTS);
-    // Legacy digests lack a complete input list. Allow fresh analysis instead
-    // of treating unverifiable prose as an already completed day.
-    if (!row?.evidenceIds) return null;
-    const dayItems = await this.storage.list<BrowsingFootprintItem>({
-      namespace: NS_ITEMS,
-      prefix: `${date}/`,
-      limit: 5_000,
-    });
-    const visible = await this.visibleIds(row.evidenceIds);
-    if (row.evidenceIds.some(id => !visible.has(id))) return null;
-    return {
-      date: String(row.date),
-      timeZone: String(row.timeZone),
-      headline: String(row.headline ?? ''),
-      summary: String(row.summary ?? ''),
-      topTopics: normalizeTopics(row.topTopics),
-      itemCount: dayItems.length,
-      analyzedAt: row.analyzedAt ? String(row.analyzedAt) : null,
-      updatedAt: String(row.updatedAt),
-    };
+    // A saved analysis can still be current while its narrative is hidden
+    // behind a Browser visit. Only getSummary may expose that narrative.
+    if (!row?.analyzedAt || !row.evidenceIds) return false;
+    const visible = await this.visibleIds(row.evidenceIds, { excludedApps });
+    return row.evidenceIds.every(id => visible.has(id));
   }
 
   async replaceDayAnalysis(
@@ -266,10 +262,14 @@ export class BrowsingFootprintStore {
     return true;
   }
 
-  async listItems(args: { from: string; to: string; appId?: string; kind?: BrowsingItemKind; limit?: number }): Promise<BrowsingFootprintItem[]> {
+  async listItems(args: { from: string; to: string; appId?: string; kind?: BrowsingItemKind; limit?: number; timeZone?: string; excludedApps?: readonly string[] }): Promise<BrowsingFootprintItem[]> {
     const limit = Math.max(1, Math.min(500, args.limit ?? 200));
     const pageSize = 500;
     const filtered: BrowsingFootprintItem[] = [];
+    const zone = normalizeTimeZone(args.timeZone);
+    const { after, before } = localDayUtcBounds(args.from, args.to, zone);
+    const footprint = { preferBrowser: { after, before }, excludedApps: args.excludedApps };
+    const excluded = appExclusion(args.excludedApps);
     const byRecency = (a: BrowsingFootprintItem, b: BrowsingFootprintItem) => b.capturedAt.localeCompare(a.capturedAt) || a.id.localeCompare(b.id);
     let cursor: string | undefined;
     while (true) {
@@ -280,9 +280,10 @@ export class BrowsingFootprintStore {
         lte: `${args.to}/\uffff`,
         limit: pageSize,
       });
-      const visible = await this.visibleIds(entries.flatMap(entry => entry.value.evidenceId ? [entry.value.evidenceId] : []));
+      const visible = await this.visibleIds(entries.flatMap(entry => entry.value.evidenceId ? [entry.value.evidenceId] : []), footprint);
       for (const entry of entries) {
         const item = normalizeItem(entry.value);
+        if (excluded(item)) continue;
         if (item.evidenceId && !visible.has(item.evidenceId)) continue;
         if (args.appId && item.appId !== args.appId) continue;
         if (args.kind && item.kind !== args.kind) continue;
@@ -294,12 +295,29 @@ export class BrowsingFootprintStore {
       cursor = entries.at(-1)!.key;
       await yieldTurn();
     }
+    // Browser topics are a fresh projection. Never copy page data into
+    // heuristic storage or submit these observations to an analyzer.
+    if (this.context.queryBrowserTopics && (!args.kind || args.kind === 'article') && (!args.appId || args.appId === 'mote.browser')) {
+      const topics = await this.context.queryBrowserTopics({ after, before, limit, excludedApps: args.excludedApps });
+      for (const browser of topics) {
+        const { capturedAt, title, deviceId, uri, evidenceRefs } = browser;
+        const evidenceId = evidenceRefs[0].slice('capture:'.length);
+        filtered.push({
+          id: 'browser-' + evidenceId, date: localDateKey(capturedAt, zone), capturedAt,
+          deviceId, platform: 'Chrome', appId: 'mote.browser', appName: 'Mote Browser',
+          kind: 'article', title, summary: '', topic: title, url: uri,
+          evidenceId, source: 'browser', browser, createdAt: capturedAt, updatedAt: capturedAt,
+        });
+      }
+      filtered.sort(byRecency);
+      if (filtered.length > limit) filtered.length = limit;
+    }
     return filtered;
   }
 
-  async getSummary(from: string, to: string, timeZone?: string) {
+  async getSummary(from: string, to: string, timeZone?: string, excludedApps?: readonly string[]) {
     const tz = normalizeTimeZone(timeZone);
-    const items = await this.listItems({ from, to, limit: 500 });
+    const items = await this.listItems({ from, to, limit: 500, timeZone: tz, excludedApps });
     const byAppMap = new Map<string, { appId: string; appName: string; count: number }>();
     const byKind = emptyByKind();
     const topicMap = new Map<string, number>();
@@ -313,7 +331,7 @@ export class BrowsingFootprintStore {
       byKind[item.kind] = (byKind[item.kind] ?? 0) + 1;
 
       if (item.topic.trim()) {
-        topicMap.set(item.topic.trim(), (topicMap.get(item.topic.trim()) ?? 0) + 1);
+        topicMap.set(item.topic.trim(), (topicMap.get(item.topic.trim()) ?? 0) + (item.browser?.visits ?? 1));
       }
     }
 
@@ -328,7 +346,9 @@ export class BrowsingFootprintStore {
     for (const item of items) {
       countsByDate.set(item.date, (countsByDate.get(item.date) ?? 0) + 1);
     }
-    const visible = await this.visibleIds(digestEntries.flatMap(entry => entry.value.evidenceIds ?? []));
+    const visible = await this.visibleIds(digestEntries.flatMap(entry => entry.value.evidenceIds ?? []), {
+      preferBrowser: localDayUtcBounds(from, to, tz), excludedApps,
+    });
     const digests: BrowsingDayDigest[] = digestEntries
       .filter(({ value }) => value.evidenceIds?.every(id => visible.has(id)))
       .map(({ value: row }) => ({

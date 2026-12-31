@@ -1,4 +1,5 @@
 import {listShadowedCaptureIds} from './cross-source-dedup.js';
+import {browserTopics,footprintCaptureIncluded,preferBrowserReading} from './browser-evidence-storage.js';
 import type {PgDatabase} from './pg-database.js';
 import {StoreError} from './store-error.js';
 import {PgParams} from './pg-evidence.js';
@@ -225,6 +226,9 @@ export class PluginContextStorage implements MoteContextPort {
       return [...counts.values()];
   }
 
+  queryBrowserTopics(args:Parameters<NonNullable<MoteContextPort['queryBrowserTopics']>>[0]){
+    return this.read(async denied=>(await browserTopics(this.db,args,denied)).items);
+  }
   queryVisibleCaptures(args:Parameters<MoteContextPort['queryVisibleCaptures']>[0]){
     return this.read(denied=>this.captures(args,Math.max(1,Math.min(100000,args.limit??10000)),denied));
   }
@@ -233,6 +237,12 @@ export class PluginContextStorage implements MoteContextPort {
     const excluded=p.bind([...denied]),clauses=[where,`coalesce(i.source_id,'')<>ALL(${excluded}::text[])`,
       `coalesce(i.provenance_source_id,'')<>ALL(${excluded})`,`('device:'||coalesce(i.device_id,''))<>ALL(${excluded})`];
     if(args.excludeActivityAndDeviceEvents!==false)clauses.push("i.privacy_collection IS DISTINCT FROM 'activity' AND i.capture_source NOT IN ('activity','device_event')");
+    if(args.footprint){
+      const {excludedApps,preferBrowser}=args.footprint;
+      const included=footprintCaptureIncluded(p,excludedApps);
+      if(included)clauses.push(included);
+      if(preferBrowser)clauses.push(preferBrowserReading(preferBrowser,p,{excluded,excludedApps}));
+    }
     if(args.ids)clauses.push('i.id=ANY('+p.bind(args.ids)+')');
     const count=p.bind(limit);
     if(args.sampleAcrossRange)clauses.push('i.context_at>='+p.bind(args.after));

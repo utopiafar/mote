@@ -5,6 +5,8 @@ import {sourceItemKinds} from './source-kinds.js';
 export {sourceItemKinds};
 import {sourceMetadataSchema} from './metadata.js';
 import {boundedJsonRecordSchema} from './event-time.js';
+import {isBrowserEvidenceUrl,sourceProviderMetadataSchema} from './browser-evidence.js';
+export {browserEvidenceSchema,isBrowserEvidenceUrl,type BrowserEvidence} from './browser-evidence.js';
 export {
   boundedJsonRecordSchema,
   effectiveContentTimeMs,
@@ -179,8 +181,16 @@ export const sourceItemSchema=z.object({
   deleted:z.boolean().default(false),
   metadata:sourceMetadataSchema.optional(),
   document:documentSchema.optional(),
-  providerMeta:originalMetadataSchema.optional(),
+  providerMeta:sourceProviderMetadataSchema.optional(),
 }).strict().superRefine((v,ctx)=>{
+  const browser=v.providerMeta?.browser;
+  if(browser){
+    const message=browser.kind==='message';
+    if(v.kind!==(message?'message':'event')||v.layer!=='snapshot'||v.deleted||!v.text.trim()||!isBrowserEvidenceUrl(v.uri)||
+        v.title.length>500||v.metadata||v.mimeType!==undefined||v.modifiedAt||
+        (message?v.document?.contentRole!=='transcript'||Object.keys(v.document).length!==1:v.document!==undefined))
+      ctx.addIssue({code:'custom',message:'Browser observations require a visible snapshot and a clean page URL'});
+  }
   if(v.document?.fileIndex){const i=v.document.fileIndex;
     // A ready snapshot SourceItem with empty text is a processed-metadata
     // projection: SourceStore never loads snapshot_text into this DTO, so both
@@ -203,4 +213,4 @@ export const sourceItemSchema=z.object({
 });
 export type SourceItem=z.infer<typeof sourceItemSchema>;
 export type SourceItemRecord=SourceItem&{captureId:string;sourceId:string;receivedAt:string;current:boolean};
-export const provenanceSchema=z.object({sourceId:sourceIdSchema,externalId:z.string().max(1000),revision:z.string().max(200),mimeType:z.string().max(200).optional(),layer:z.enum(['snapshot','reference','original','derived']),uri:z.string().max(4000).optional(),modifiedAt:timestamp.optional(),calendar:calendarSchema.optional(),deleted:z.boolean().default(false),metadata:sourceMetadataSchema.optional(),document:documentSchema.optional(),providerMeta:originalMetadataSchema.optional()}).strict();
+export const provenanceSchema=z.object({sourceId:sourceIdSchema,externalId:z.string().max(1000),revision:z.string().max(200),mimeType:z.string().max(200).optional(),layer:z.enum(['snapshot','reference','original','derived']),uri:z.string().max(4000).optional(),modifiedAt:timestamp.optional(),calendar:calendarSchema.optional(),deleted:z.boolean().default(false),metadata:sourceMetadataSchema.optional(),document:documentSchema.optional(),providerMeta:sourceProviderMetadataSchema.optional()}).strict();

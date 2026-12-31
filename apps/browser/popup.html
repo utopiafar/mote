@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mote Browser</title>
+  <link rel="stylesheet" href="popup.css">
+  <script src="popup.js" defer></script>
+</head>
+<body>
+  <header><img src="icon48.png" width="34" height="34" alt=""><div><h1>Mote Browser</h1><p id="connection" role="status"></p></div>
+    <button hidden id="pause" data-copy="pause"></button>
+  </header>
+  <main>
+    <p role="alert" id="error" hidden></p>
+    <section id="pairing" hidden>
+      <label for="invite" data-copy="pairLabel"></label>
+      <p data-copy="pairHint"></p>
+      <textarea id="invite" rows="3" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="12000" dir="ltr"></textarea>
+      <strong id="address" dir="ltr"></strong>
+      <p data-copy="connectHelp"></p>
+      <button type="button" class="primary" id="pair" data-copy="pair"></button>
+      <small data-copy="independent"></small>
+    </section>
+    <div id="paired" hidden>
+      <section>
+        <div class="line">
+          <div><h2 data-copy="current"></h2><strong id="origin" dir="ltr"></strong></div>
+          <button role="switch" id="toggle" data-copy="current" aria-checked="false"></button>
+        </div>
+        <label id="manual"><span data-copy="askSite"></span><input type="url" id="site" dir="ltr" autocapitalize="off" spellcheck="false"></label>
+        <p id="scope"></p>
+        <p id="layout" role="status" hidden></p>
+        <button hidden id="exclude" data-copy="exclude"></button>
+      </section>
+      <section>
+        <h2 id="central" dir="ltr"></h2>
+        <div class="line"><span id="delivery" role="status"></span><button hidden data-copy="retry" id="retry"></button></div>
+        <p id="skipped" role="status" hidden></p>
+        <div id="rejections" hidden>
+          <p id="rejection" role="alert" aria-atomic="true"></p>
+          <small data-copy="held" id="held"></small>
+          <button type="button" id="discard" data-copy="discard" aria-describedby="rejection held"></button>
+        </div>
+        <div id="last" role="status"></div>
+        <small data-copy="disclosure"></small>
+        <button hidden id="acknowledge" data-copy="acknowledge"></button>
+      </section>
+      <details id="hosts"><summary data-copy="sites"></summary><div id="list"></div></details>
+      <p data-copy="deletion" class="hint"></p>
+      <footer><a id="manage" target="_blank" rel="noopener noreferrer" data-copy="manage"></a>
+        <button id="disconnect" data-copy="disconnect"></button></footer>
+    </div>
+  </main>
+</body>
+</html>

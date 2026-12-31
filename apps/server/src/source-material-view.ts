@@ -26,6 +26,11 @@ const notificationRecord=z.object({capturedAt:z.string().datetime({offset:true})
 /** Built-in capture organizers declare these blocks. Internal locators and
  * processing metadata stay available in the pinned raw structure. */
 function captureDisplay(kind:string,title:string,block:MaterialStoredBlock):Display|undefined {
+  if(kind==='mote.browser-conversation'){
+    const [id]=block.memberIds;
+    if(block.memberIds.length!==1||block.kind!=='text'||block.format!=='transcript'||!z.string().uuid().safeParse(id).success)return;
+    return {type:'text',text:block.text,sourceType:'message',sourceRef:'capture:'+id};
+  }
   if(block.kind!=='text')return display(block);
   if(kind==='mote.screen-segment'){
     if(block.format==='plain')return {type:'text',text:block.text};
