@@ -15,7 +15,7 @@ export const currentProposal=()=>({answer:'Generated self-contained instruction 
 export const ownerQuestion=()=>({answer:JSON.stringify({state:'needs_owner_input',question:{prompt:'Which generated output style should the plan use?',reason:'The current request does not choose an output style.',choices:[],evidence:[]}}),citationIds:[]});
 export function gate(){let release!:()=>void;return{promise:new Promise<void>(resolve=>{release=resolve;}),release:()=>release()};}
 export const instruction='GENERATED CURRENT OWNER INSTRUCTION: Prepare a three-step plan from only this message: reserve 20 minutes for reading, then write a short recap. No archive lookup or external action is requested.';
-export async function until<T>(read:()=>T|undefined|Promise<T|undefined>,label:string){const end=Date.now()+8000;while(Date.now()<end){const value=await read();if(value)return value;await new Promise(resolve=>setTimeout(resolve,10));}assert.fail('Generated current instruction did not settle: '+label);}
+export async function until<T>(read:()=>T|undefined|Promise<T|undefined>,label:string,timeoutMs=8000){const end=Date.now()+timeoutMs;while(Date.now()<end){const value=await read();if(value)return value;await new Promise(resolve=>setTimeout(resolve,10));}assert.fail('Generated current instruction did not settle: '+label);}
 type FixtureOptions={
  connectors?:NonNullable<ConfigurationPlatformOptions['initialDocument']>['connectors'];
  connectorTesting?:NonNullable<Parameters<typeof buildApp>[1]>['connectorTesting'];

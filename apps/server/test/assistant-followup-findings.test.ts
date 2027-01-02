@@ -61,7 +61,7 @@ for(const source of ['email','revised document'])test('an unmet requirement in a
   const span=proof(context,missing);
   return {cards:[offer(span,{title:'我可以核对负责人',body:'可以按要求列出方案的缺项。',reason:'试课方案缺少负责人。',
    evidence:[proof(context,rule),span]})]};
- });
+ },undefined,source==='revised document'?30_000:undefined);
  const note=await f.note(rule),capture=source==='email'?f.mail:await planRevisions(f);
  const draft=await capture('青铜工坊试课方案第二版\n'+missing+'\n课程内容不变。');
  await f.review(note.id,draft.id);

@@ -3,9 +3,8 @@ import {z} from 'zod';
 /** Central configuration for Ideas/Goals follow-up ingestion, decay lifecycle,
  * Coding review gating, and cross-source duplicate suppression. */
 export const assistantSettingsSchema=z.object({
-  /** Maximum age (in days) between content time and ingestion time for automatic
-   * Ideas/Goals follow-up and owner-question creation. Older historical backfills
-   * remain searchable and Memory-eligible without generating active cards/questions. */
+  /** Freshness window for priority follow-up and owner questions. Older
+   * evidence can still support lasting ideas and ongoing work without alerts. */
   backfillDays:z.number().int().min(1).max(365).default(30),
   /** Age (in days) after which open Ideas/Goals items without an explicit future
    * deadline and without recent updates are automatically archived (recoverable). */

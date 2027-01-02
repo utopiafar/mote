@@ -37,7 +37,7 @@ export const obligation=(span:Span,title:string,changes:Record<string,unknown>={
 // The provider is the existing local streaming double. Keep the real Agent,
 // automatic ChangeFeed consumer, original grants, validation and commit path.
 export async function followupFixture(t:TestContext,interpret:(context:Context,round:number)=>Interpretation|Promise<Interpretation>,
- prepare?:(input:ModelRequest)=>unknown|Promise<unknown>){
+ prepare?:(input:ModelRequest)=>unknown|Promise<unknown>,settlementTimeoutMs?:number){
  const contexts:Context[]=[],preparations:ModelRequest[]=[],errors:unknown[]=[];
  const f=await currentInstructionFixture(t,async input=>{
   try{
@@ -117,7 +117,7 @@ export async function followupFixture(t:TestContext,interpret:(context:Context,r
    check();
    const record=await records.get(id);
    return ['succeeded','blocked','failed','stale','cancelled'].includes(record.state)?record:undefined;
-  },'task '+id).catch(async error=>{
+  },'task '+id,settlementTimeoutMs).catch(async error=>{
    const page=await records.page({limit:100});
    t.diagnostic(JSON.stringify({providerRequests:f.requests.length,reviews:contexts.length,
     work:page.items.map(({kind,state})=>({kind,state}))}));

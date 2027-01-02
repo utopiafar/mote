@@ -13,7 +13,7 @@ import {BackgroundModelAuthorization} from './background-model-authorization.js'
 import {BatchProcessing,type BatchRequest} from './batch-processing.js';
 import {TaskRecords,type AssertTaskCurrent,type TaskRecord} from './task-records.js';
 import {retireTaskRecordsByIds} from './task-evidence.js';
-import {assistantChangeWorkId} from './unified-storage.js';
+import {assistantChangeWorkId,sourceCaptureCurrentSql,sourceHeadId} from './unified-storage.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 
 type ChangeRow={seq:number;kind:'original'|'material'|'feedback';identity:string;source_id:string|null;object_id:string|null;previous_revision:string|null;at:number};
@@ -24,12 +24,22 @@ const saveWork=async(db:Store['db'],row:WorkRow)=>{
   ON CONFLICT(id) DO UPDATE SET item_id=excluded.item_id,revision=excluded.revision,content_text=excluded.content_text,metadata_json=excluded.metadata_json,current=excluded.current,updated_at=excluded.updated_at`,[assistantChangeWorkId(row.key),row.task_id,row.started_batch??'',row.source_id,JSON.stringify(row),!row.needs_review,nowIso,nowIso]);
  await bumpProjectionRevision(db,FOLLOWUP_REVISION);
 };
-type ReadyChange={task:TaskRecord;input:AssistantChangeInput};
+type ReadyChange={task:TaskRecord;input:AssistantChangeInput;backfill?:boolean};
+type Candidate={taskId:string;sourceId:string;sourceKind:string|null;materialId:string|null;captureId:string|null;blocked:boolean;lastAt:number;firstAt:number;contentAt:string;ingestedAt:string;titleHint?:string;modifiedAt?:string;deviceTimeZone?:string};
 type MaterialState=Pick<MaterialRecord,'ref'|'coverage'>&{artifacts:Pick<NonNullable<MaterialRecord['artifacts']>[number],'key'|'state'|'reason'>[]};
 export type AssistantChangeInput={root:string;sourceId:string;captureId?:string;observedAt?:string;sourceRevision?:string;document?:SourceDocument;
   material?:MaterialState;readiness:'pending'|'ready'|'partial';evidenceIds:string[]};
 
 const DEFERRED_SETTINGS_KEY='assistant-change-deferred';
+const REPAIR_KEY='assistant-material-repair-v1';
+const REPAIR_PAGE=8;
+
+// A reference-only connection still admits references. Keep the receipt of
+// a current original until its content grant returns, without reading its body.
+const pausedReceiptSql=`(NOT s.enabled OR s.excluded OR (s.config_json->>'retention'='reference' AND
+ (j.identity LIKE 'source:%' OR EXISTS(SELECT FROM items i WHERE i.id=substring(j.identity FROM 9)
+  AND i.source_id=s.id AND i.deleted_at IS NULL AND NOT i.privacy_excluded AND i.canonical_item_id IS NULL
+  AND i.payload_json#>>'{provenance,layer}' IS DISTINCT FROM 'reference' AND ${sourceCaptureCurrentSql('i.id')}))))`;
 
 async function readDeferred(db:Store['db']):Promise<Map<number,number>>{
  const raw=(await db.get('SELECT value FROM runtime_state WHERE key=$1',[DEFERRED_SETTINGS_KEY]))?.value;
@@ -58,6 +68,7 @@ export class AssistantChangeFeed {
  // Cache task revisions whose frozen input is still pending so repeated polls
  // avoid decrypting and snapshotting unchanged waiting rows until revision moves.
  private readonly pendingRevision=new Map<string,number>();
+ private repairComplete=false;
  constructor(private readonly store:Store,private readonly materials:MaterialStore,private readonly control:BackgroundModelAuthorization,
   private readonly assertCurrent:AssertTaskCurrent,private readonly now=Date.now,private readonly settleMs=15000,private readonly maximumWaitMs=60000){
   if(!Number.isSafeInteger(settleMs)||settleMs<0||!Number.isSafeInteger(maximumWaitMs)||maximumWaitMs<settleMs)throw Error('Invalid assistant change settling interval');
@@ -72,6 +83,12 @@ export class AssistantChangeFeed {
     count(*) FILTER (WHERE (r.metadata_json#>>'{manifest,coverage,state}')='partial'),
     count(*) FILTER (WHERE (r.metadata_json#>>'{manifest,coverage,state}')='pending'),$1
    FROM material_state h JOIN material_state r ON r.id='mr:'||h.item_id||'@'||h.revision AND r.kind='material_revision' WHERE h.kind='material_head' AND h.current ON CONFLICT(id) DO NOTHING`,[new Date(this.now()).toISOString()]);
+  // Freeze a finite range of existing heads once. New intake has its own
+  // journal and must never reset this checkpoint, including on restart.
+  await db.run(`INSERT INTO runtime_state(key,value)
+   SELECT $1,COALESCE((SELECT json_build_object('after','mh:','through',id)::text
+     FROM material_state WHERE kind='material_head' AND id>'mh:' AND id<'mi:' ORDER BY id DESC LIMIT 1),'done')
+   WHERE NOT EXISTS(SELECT FROM runtime_state WHERE key=$1) ON CONFLICT DO NOTHING`,[REPAIR_KEY]);
   control.onReceive('assistant-change-feed',async(identity,disclosure,eligible)=>{
    const isSource=identity.startsWith('source:');
    const checkpoint=isSource?(()=>{try{const parsed=JSON.parse(identity.slice(7));return Array.isArray(parsed)?String(parsed[1]??''):undefined;}catch{return undefined;}})():undefined;
@@ -96,6 +113,14 @@ export class AssistantChangeFeed {
       retire.add(item.task_id);
       if(item.started_batch){
        retire.add(item.started_batch);
+       // A tool-only append can replace the checkpoint without changing
+       // evidence anchors. Retire its unfinished review with the batch so
+       // the consumer can release surviving claims under the stop fence.
+       const review=await db.get<{id:string}>(`SELECT f.id FROM task_records b
+        JOIN task_records f ON f.operation_id=b.operation_id AND f.kind='assistant.followup'
+        WHERE b.id=$1 AND b.state<>'cancelled' AND f.state IN ('waiting','running')
+         AND f.input_json->>'batchId'=$1 AND f.input_json#>>'{admission,kind}'='automatic' FOR UPDATE OF f`,[item.started_batch]);
+       if(review)retire.add(review.id);
        for(const step of await db.all("SELECT (input#>>'{itemId}') AS id FROM jobs WHERE kind='batch.item' AND (input#>>'{batchId}')=$1",[item.started_batch]))if(step.id)retire.add(String(step.id));
       }
      }
@@ -124,18 +149,27 @@ export class AssistantChangeFeed {
   }
   const artifacts=(material?.artifacts??[]).map(({key,state,reason})=>({key,state,...(reason?{reason}:{})}));
   const extracted=artifacts.find(item=>item.key==='extracted-text');
-  const waiting=Boolean(capture?.source==='file'&&capture.provenance?.layer!=='reference'&&(!material||extracted?.state!=='ready'||material.coverage.state==='pending')||!capture&&(!material||material.coverage.state==='pending'||material.revision===previousRevision));
+  // Deterministically decoded documents already have a body. If an extraction
+  // stage exists it remains authoritative, even when a preview is available.
+  const fileReady=extracted?extracted.state==='ready':artifacts.some(item=>item.key==='source-body'&&item.state==='ready');
+  const waiting=Boolean(capture?.source==='file'&&capture.provenance?.layer!=='reference'&&(!material||!fileReady||material.coverage.state==='pending')||!capture&&(!material||material.coverage.state==='pending'||material.revision===previousRevision));
   const partial=Boolean(material&&(material.coverage.state==='partial'||extracted?.state==='failed'||extracted?.state==='unavailable'));
   const ids=captureId?[captureId]:material?await this.materials.evidenceIds(material.ref):[];
   return {root,sourceId,...(captureId?{captureId}:{}),...(capture?{observedAt:capture.capturedAt}:{}),
    ...(capture?.provenance?.revision?{sourceRevision:capture.provenance.revision}:{}),...(capture?.provenance?.document?{document:capture.provenance.document}:{}),
    ...(material?{material:{ref:material.ref,coverage:material.coverage,artifacts}}:{}),readiness:waiting?'pending':partial?'partial':'ready',evidenceIds:ids};
  }
- private async saveOriginal(row:ChangeRow){
+ private async saveOriginal(row:ChangeRow,repairMaterialId?:string){
   const root=row.identity,sourceId=row.source_id!;let captureId:string|null=null,materialIdValue:string|null=null,key:string;
+  const checkPaused=async()=>{
+   if(await this.store.db.get(`SELECT FROM assistant_change_log j JOIN sources s ON s.id=j.source_id
+    WHERE j.seq=$1 AND ${pausedReceiptSql}`,[row.seq]))
+    throw new StoreError('Assistant source is paused',409);
+  };
   if(root.startsWith('capture:')){
-   captureId=root.slice(8);const capture=(await this.store.evidence([captureId]))[0];
-   if(!capture||!await this.store.isCurrentEvidence(captureId)||capture.provenance?.deleted||capture.provenance?.layer==='derived')return;
+   captureId=root.slice(8);const capture=(await this.store.evidenceMetadata([captureId]))[0];
+   if(!capture||!await this.store.isCurrentEvidence(captureId)){await checkPaused();return;}
+   if(capture.provenance?.deleted||capture.provenance?.layer==='derived')return;
    if(capture.provenance&&!capture.provenance.document?.coding){
     key=sha256(JSON.stringify(['source',capture.provenance.sourceId,capture.provenance.externalId]));
     materialIdValue=materialId(capture.provenance.sourceId,capture.provenance.externalId);
@@ -144,14 +178,36 @@ export class AssistantChangeFeed {
    if(!row.object_id)return;
    const group=await this.store.db.get("SELECT (metadata_json#>>'{codingSession,group}') AS group_key,revision AS checkpoint FROM items WHERE source_id=$1 AND external_id=$2 AND external_id LIKE 'coding-session:%'",[sourceId,row.object_id]);
    if(!group||sourceModelIdentity(sourceId,String(group.checkpoint))!==root)return;
+   await checkPaused();
    key=sha256(JSON.stringify(['archive',sourceId,row.object_id]));materialIdValue=materialId(sourceId,String(group.group_key));
   }
   const prevRow=await this.store.db.get("SELECT metadata_json FROM pipeline_work_queue WHERE id=$1 AND kind='assistant_change_work'",[assistantChangeWorkId(key)]);
   const previous=prevRow?parseWork(prevRow.metadata_json):undefined;
-  if(previous?.root===root)return;
+  const requestId='assistant-change:'+row.seq;
+  if(repairMaterialId){
+   if(materialIdValue&&materialIdValue!==repairMaterialId)return;
+   materialIdValue=repairMaterialId;
+   if(previous?.root===root){
+    if(previous.started_batch||previous.needs_review)return;
+    const task=await this.tasks.get(previous.task_id);
+    if(task.state!=='waiting')return;
+    const prior=await this.tasks.input<AssistantChangeInput>(task.id,task.revision,this.assertCurrent);
+    const input=await this.snapshot(root,sourceId,captureId,materialIdValue,row.previous_revision);
+    if(!input?.material||isDeepStrictEqual(prior,input))return;
+    await this.tasks.replaceWaitingInput(task.id,task.revision,input,{version:1,complete:true,ids:input.evidenceIds},this.assertCurrent);
+    await saveWork(this.store.db,{...previous,material_id:materialIdValue});
+    return;
+   }
+   // The operation spans revisions. Only a decision on this exact receipt
+   // survives detachment, including earlier capture-based repair requests.
+   if(await this.store.db.get(`SELECT 1 FROM task_records WHERE kind='assistant.change' AND operation_id=$1
+    AND (request_id IN ($2,$3) OR input_json->>'root'=$4) LIMIT 1`,
+    ['assistant-change:'+key,requestId,captureId?REPAIR_KEY+':'+captureId:null,root]))return;
+  }else if(previous?.root===root)return;
   const input=await this.snapshot(root,sourceId,captureId,materialIdValue,row.previous_revision);if(!input)return;
+  if(repairMaterialId&&!input.material)return;
   if(previous&&!previous.started_batch){const old=await this.tasks.get(previous.task_id);if(!['stale','cancelled','succeeded','skipped'].includes(old.state))await this.tasks.setState(old.id,old.revision,'stale');}
-  const task=await this.tasks.create({operationId:'assistant-change:'+key,kind:'assistant.change',requestId:'assistant-change:'+row.seq,input,
+  const task=await this.tasks.create({operationId:'assistant-change:'+key,kind:'assistant.change',requestId,input,
    evidenceDependencies:{version:1,complete:true,ids:input.evidenceIds}},this.assertCurrent);
   const at=this.now(),first=previous&&!previous.started_batch?previous.first_at:at;
   await saveWork(this.store.db,{key,root,source_id:sourceId,capture_id:captureId,material_id:materialIdValue,previous_revision:row.previous_revision,task_id:task.id,first_at:first,last_at:at,started_batch:null,needs_review:0});
@@ -182,6 +238,81 @@ export class AssistantChangeFeed {
    }
   }
  }
+ /** Reconcile only a material's own current original. A projection, attachment
+  * or shared member cannot manufacture a new trigger. Like live intake this
+  * stores private work only. readyInput and submit still check live grants. */
+ private async repairPage(limit:number){
+  await this.transaction(async()=>{
+   const db=this.store.db;
+   const state=await db.get<{value:string}>('SELECT value FROM runtime_state WHERE key=$1',[REPAIR_KEY]);
+   if(!state||state.value==='done')return;
+   // Keep one deferred cursor per paused source, never a list of its captures.
+   const page=JSON.parse(state.value) as {after:string;through:string;source?:string;paused?:string[];member?:{head:string;seq:number}};
+   const paused=new Set(page.paused);
+   if(page.after===page.through){
+    const resumed=await db.get<{id:string}>(`SELECT id FROM sources WHERE id=ANY($1::text[]) AND enabled AND NOT excluded
+     AND config_json->>'retention' IS DISTINCT FROM 'reference' ORDER BY id LIMIT 1`,[[...paused]]);
+    if(!resumed)return;
+    paused.delete(resumed.id);page.source=resumed.id;page.after='mh:';
+   }
+   const heads=await db.all<{id:string;item_id:string;revision:string;source:string;external:string;checkpoint:string|null}>(`
+    SELECT id,item_id,revision,content_text AS source,metadata_json->>'external_id' AS external,
+     (SELECT cs.metadata_json->>'archive_checkpoint' FROM material_state cs
+      WHERE cs.id='mat_cs:'||h.item_id||':'||h.revision AND cs.kind='material_coding_snapshot') AS checkpoint
+    FROM material_state h WHERE kind='material_head' AND current AND id>$1 AND id<=$2
+     AND ($4::text IS NULL OR content_text=$4)
+     AND (metadata_json->>'sequence')::bigint>=COALESCE((metadata_json->>'min_visible_sequence')::bigint,1)
+    ORDER BY id LIMIT $3`,[page.after,page.through,limit,page.source??null]);
+   let remaining=limit;
+   for(const head of heads){
+    // A portable restore may have perfect material membership but deliberately
+    // has no receipt. Require a consumed original from the actual source.
+    type Receipt=ChangeRow&{paused:boolean};
+    const originals=head.checkpoint?await db.all<Receipt>(`
+     SELECT j.*, ${pausedReceiptSql} AS paused FROM assistant_change_log j
+     JOIN sources s ON s.id=j.source_id
+     WHERE j.kind='original' AND j.identity=$1 AND j.source_id=$2 AND j.object_id IS NOT NULL
+       AND j.seq<=(SELECT cursor FROM assistant_change_state WHERE id=1)
+       AND j.previous_revision IS DISTINCT FROM $3 LIMIT 1`,
+     [sourceModelIdentity(head.source,head.checkpoint),head.source,head.revision]):await db.all<Receipt>(`
+     SELECT j.*, ${pausedReceiptSql} AS paused
+     FROM evidence_links l JOIN items c ON c.id=substring(l.target_id FROM 9) AND l.target_id='capture:'||c.id
+     JOIN assistant_change_log j ON j.kind='original' AND j.identity=l.target_id
+       AND j.source_id=COALESCE(c.source_id,'device:'||c.device_id)
+       AND j.seq>$6 AND j.seq<=(SELECT cursor FROM assistant_change_state WHERE id=1)
+     LEFT JOIN sources s ON s.id=c.source_id
+     WHERE l.owner_type='material_rev' AND l.owner_id=$4 AND l.target_type='capture'
+      AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL AND NOT c.privacy_excluded AND c.canonical_item_id IS NULL
+      AND ((c.source_id=$3 AND c.external_id=$2 AND c.payload_json#>>'{provenance,layer}' IN ('original','snapshot')
+        AND c.id=(SELECT content_text FROM connector_sync_state WHERE id=$1 AND kind='source_head' AND current)
+        AND c.payload_json#>'{provenance,document,coding}' IS NULL)
+       OR (c.source_id IS NULL AND EXISTS(SELECT FROM pipeline_work_queue m
+        WHERE m.kind='mo_input' AND m.current AND m.item_id=c.id AND m.metadata_json->>'material_id'=$5
+         AND m.revision IN ('mote.authored-record','mote.capture-event','mote.state-series','mote.media-intervals'))))
+     ORDER BY j.seq LIMIT $7`,
+     [sourceHeadId(head.source,head.external),head.external,head.source,head.item_id+'@'+head.revision,head.item_id,
+      page.member?.head===head.id?page.member.seq:0,remaining+1]);
+    for(const original of originals.slice(0,remaining)){
+     if(original.paused){paused.add(original.source_id!);continue;}
+     try{
+      await db.transaction(()=>this.saveOriginal(original,head.item_id));
+     }catch(error){
+      // An inaccessible or withdrawn member must not block unrelated sources.
+      if(!(error instanceof StoreError&&[404,409].includes(error.statusCode)))throw error;
+     }
+    }
+    // A media interval can have many independently received members.
+    if(originals.length>remaining){page.member={head:head.id,seq:originals[remaining-1]!.seq};break;}
+    delete page.member;
+    page.after=head.id;
+    remaining-=Math.max(1,originals.length);
+    if(!remaining)break;
+   }
+   if(!heads.length||heads.length<limit&&page.after===heads.at(-1)!.id)page.after=page.through;
+   const value=page.after===page.through&&!paused.size?'done':JSON.stringify({...page,paused:[...paused]});
+   await db.run('UPDATE runtime_state SET value=$2,updated_at=now() WHERE key=$1',[REPAIR_KEY,value]);
+  });
+ }
  /** Process each event in its own transaction. Cursor and task input move
   * together, so a failed item cannot acknowledge a half-created task. Full
   * storage leaves the event pending for a later poll, including at startup. */
@@ -193,8 +324,15 @@ export class AssistantChangeFeed {
   // An unavailable input is not allowed to stall unrelated sources. Its
   // original log row stays durable and is retried on later existing polls,
   // including across restarts via the durable deferred list in settings.
-  const deferred=[...(await readDeferred(this.store.db)).entries()].sort((a,b)=>a[1]-b[1]||a[0]-b[0]).slice(0,limit);
-  for(const [seq] of deferred)try{
+  const pending=[...(await readDeferred(this.store.db))].sort((a,b)=>a[1]-b[1]||a[0]-b[0]);
+  // Paused receipts keep their journal positions without taking retry slots
+  // or opening writer transactions until the source is available again.
+  const deferred=pending.length?await this.store.db.all<{seq:number}>(`SELECT d.seq
+   FROM unnest($1::bigint[]) WITH ORDINALITY d(seq,ord)
+   WHERE NOT EXISTS(SELECT FROM assistant_change_log j JOIN sources s ON s.id=j.source_id
+    WHERE j.seq=d.seq AND j.kind='original' AND ${pausedReceiptSql})
+   ORDER BY d.ord LIMIT $2`,[pending.map(([seq])=>seq),limit]):[];
+  for(const {seq} of deferred)try{
    await this.transaction(async()=>{
     const live=await readDeferred(this.store.db);
     if(!live.has(seq))return;
@@ -220,9 +358,14 @@ export class AssistantChangeFeed {
    }
   }
   const nextChange=async ()=>await this.store.db.get<ChangeRow>('SELECT * FROM assistant_change_log WHERE seq>(SELECT cursor FROM assistant_change_state WHERE id=1) ORDER BY seq LIMIT 1');
-  if(!await nextChange())return 0;
+  if(!this.repairComplete)this.repairComplete=!await this.store.db.get("SELECT 1 FROM runtime_state WHERE key=$1 AND value<>'done'",[REPAIR_KEY]);
+  const live=await nextChange();
+  if(!live&&this.repairComplete)return 0;
+  // Reserve a small share for recovery under continuous intake. A single
+  // available slot always belongs to the live journal first.
+  const liveLimit=this.repairComplete||limit===1?limit:limit-Math.min(REPAIR_PAGE,Math.ceil(limit/10));
   let count=0;
-  for(;count<limit;count++){
+  for(;live&&count<liveLimit;count++){
    let row:ChangeRow|undefined;
    try{const processed=await this.transaction(async()=>{
     // Select only after writer admission: waiting on another process must not
@@ -244,6 +387,8 @@ export class AssistantChangeFeed {
     catch(error){if(error instanceof StoreError&&error.statusCode===507)return count;throw error;}
    }
   }
+  if(!this.repairComplete&&count<limit)try{await this.repairPage(Math.min(REPAIR_PAGE,limit-count));}
+  catch(error){if(!(error instanceof StoreError&&error.statusCode===507))throw error;}
   return count;
  }
  async coverage(){return (await this.store.db.get('SELECT cursor,initial_captures,initial_materials,initial_complete,initial_partial,initial_pending,to_char(initial_at AT TIME ZONE \'UTC\',\'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"\') AS initial_at FROM assistant_change_state WHERE id=1'))!;}
@@ -257,7 +402,7 @@ export class AssistantChangeFeed {
   for(const row of work){const ready=await this.readyInput(parseWork(row.metadata_json),at);if(ready)result.push(ready);}
   return result;
  }
- private async readyInput(row:WorkRow,at:number):Promise<ReadyChange|undefined>{
+ private async readyInput(row:WorkRow,at:number,accept?:(input:AssistantChangeInput)=>boolean|Promise<boolean>):Promise<ReadyChange|undefined>{
   if(at<Math.min(row.last_at+this.settleMs,row.first_at+this.maximumWaitMs))return;
   const cachedPending=this.pendingRevision.get(row.task_id);
   let task:TaskRecord|undefined;
@@ -268,15 +413,21 @@ export class AssistantChangeFeed {
   }
   const auth=await this.control.view();
   if(auth.state!=='on'||auth.excludedSourceIds.includes(row.source_id))return;
+  let input:AssistantChangeInput;
   try{
    task??=await this.tasks.get(row.task_id);
    if(!['waiting','blocked'].includes(task.state))return;
-   const input=await this.tasks.input<AssistantChangeInput>(task.id,task.revision,this.assertCurrent);
+   input=await this.tasks.input<AssistantChangeInput>(task.id,task.revision,this.assertCurrent);
    if(input.readiness==='pending'||!input.evidenceIds.length){
     if(this.pendingRevision.size>=10000)this.pendingRevision.clear();
     this.pendingRevision.set(task.id,task.revision);
     return;
    }
+  }catch{return;}
+  // A policy rejection on the permission-checked frozen input needs no
+  // Material hydration. Positive decisions still require an exact live match.
+  if(accept&&!await accept(input))return;
+  try{
    const current=await this.snapshot(row.root,row.source_id,row.capture_id,row.material_id,row.previous_revision);
    if(!current||!isDeepStrictEqual(current,input))return;
    await this.assertCurrent(input.evidenceIds);
@@ -290,16 +441,36 @@ export class AssistantChangeFeed {
   limit:number,
   accept:(input:AssistantChangeInput)=>boolean|Promise<boolean>,
   assertActive:()=>void=()=>{},
-  acceptRow?:(row:{taskId:string;sourceId:string;sourceKind:string|null;materialId:string|null;captureId:string|null;blocked:boolean;lastAt:number;firstAt:number;contentAt:string;ingestedAt:string;titleHint?:string;modifiedAt?:string;deviceTimeZone?:string})=>boolean|Promise<boolean>,
+  acceptRow?:(row:Candidate)=>boolean|Promise<boolean>,
   options?:AssistantReadySqlFilter,
+  priority?:{historyFirst:boolean;minContentAt:string;maxBackfillAgeMs:number;historical:(row:Candidate)=>Promise<boolean>},
  ):Promise<ReadyChange[]>{
   if(!Number.isSafeInteger(limit)||limit<1||limit>100)throw Error('Invalid assistant ready group');
   assertActive();
   const now=this.now();
+  if(!priority)return this.readReady(now,limit,accept,assertActive,acceptRow,options);
+  const select=async(backfill:boolean)=>{
+   const filter=backfill?{...options,preferBefore:priority.minContentAt}
+    :{...options,minContentAt:priority.minContentAt,maxBackfillAgeMs:priority.maxBackfillAgeMs};
+   const selected=await this.readReady(now,limit,accept,assertActive,async row=>
+    await priority.historical(row)===backfill&&(!acceptRow||await acceptRow(row)),filter,!backfill);
+   return backfill?selected.map(item=>({...item,backfill})):selected;
+  };
+  const first=await select(priority.historyFirst);
+  return first.length?first:select(!priority.historyFirst);
+ }
+ private async readReady(now:number,limit:number,accept:(input:AssistantChangeInput)=>boolean|Promise<boolean>,assertActive:()=>void,
+  acceptRow?: (row:Candidate)=>boolean|Promise<boolean>,options?:AssistantReadySqlFilter,fresh=false):Promise<ReadyChange[]>{
   const selected:ReadyChange[]=[];let skipped=0;
+  const historyAfter=options?.preferBefore?String((await this.store.db.get("SELECT value FROM runtime_state WHERE key='assistant-history-after'"))?.value??''):undefined;
+  const freshAfter=fresh?String((await this.store.db.get("SELECT value FROM runtime_state WHERE key='assistant-fresh-after'"))?.value??''):undefined;
   for(let offset=0;;offset+=64){
-   const query={options,offset,quietBefore:now-this.settleMs,forcedBefore:now-this.maximumWaitMs};
-   const rows=await readyCandidates(this.store.db,query);
+   const query={options,offset,historyAfter,quietBefore:now-this.settleMs,forcedBefore:now-this.maximumWaitMs};
+   // While continuing past rejected rows, reserve the first five slots
+   // for the newest arrivals. Both reads together examine at most one page.
+   const newest=freshAfter?await readyCandidates(this.store.db,{...query,size:5}):[];
+   const page=await readyCandidates(this.store.db,{...query,freshAfter,size:64-newest.length});
+   const rows=newest.length?[...newest,...page.filter(row=>!newest.some(head=>head.task_id===row.task_id))]:page;
    assertActive();
    for(const row of rows){
     assertActive();
@@ -308,8 +479,9 @@ export class AssistantChangeFeed {
      continue;
     }
     const wasPending=this.pendingRevision.has(row.task_id);
-    const ready=await this.readyInput(row,this.now());
-    if(ready&&await accept(ready.input))selected.push(ready);
+    const bounded=fresh||historyAfter!==undefined;
+    const ready=await this.readyInput(row,this.now(),bounded?accept:undefined);
+    if(ready&&(bounded||await accept(ready.input)))selected.push(ready);
     if(!ready&&wasPending&&this.pendingRevision.has(row.task_id)){
      if(++skipped%32===0){await yieldTurn();assertActive();}
     }else{
@@ -317,7 +489,14 @@ export class AssistantChangeFeed {
     }
     if(selected.length===limit)return selected;
    }
-   if(rows.length<64)break;
+   if(fresh){
+    const last=page.at(-1);
+    const next=last&&page.length+newest.length===64?JSON.stringify([!!last.blocked,last.content_at||null,last.last_at,last.key]):'';
+    if(next!==freshAfter)await this.store.db.run(`INSERT INTO runtime_state(key,value) VALUES('assistant-fresh-after',$1)
+     ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()`,[next]);
+    break;
+   }
+   if(historyAfter!==undefined||rows.length<64)break;
   }
   return selected;
  }
@@ -340,7 +519,7 @@ export class AssistantChangeFeed {
  }
  /** Submit the actual consumer's request through batch processing. Receipt claim, batch task,
   * execution steps and this work pointer commit or roll back together. */
- async submit(taskId:string,request:BatchRequest,batch:BatchProcessing,context:{evidenceIds:readonly string[];taskIds:readonly string[]}={evidenceIds:[],taskIds:[]}){
+ async submit(taskId:string,request:BatchRequest,batch:BatchProcessing,context:{evidenceIds:readonly string[];taskIds:readonly string[];authorizationRevision?:number}={evidenceIds:[],taskIds:[]}){
   return await this.transaction(async()=>{
    const rawRow=await this.store.db.get("SELECT metadata_json FROM pipeline_work_queue WHERE kind='assistant_change_work' AND item_id=$1",[taskId]);
    const row=rawRow?parseWork(rawRow.metadata_json):undefined;
@@ -371,7 +550,10 @@ export class AssistantChangeFeed {
    const nowIso=new Date().toISOString();
    for(const candidate of selected){const {task}=candidate!;
     await this.tasks.setState(task.id,task.revision,'running');
-    await this.store.db.run("UPDATE pipeline_work_queue SET revision=$1,metadata_json=jsonb_set(metadata_json,'{started_batch}',to_jsonb($2::text)),updated_at=$3 WHERE kind='assistant_change_work' AND item_id=$4",[result.id,result.id,nowIso,task.id]);
+    // Invalidation erases the private review. Keep the stop fence with its claim.
+    await this.store.db.run(`UPDATE pipeline_work_queue SET revision=$1,metadata_json=metadata_json||
+     jsonb_build_object('started_batch',$1::text,'authorization_revision',$2::int),updated_at=$3
+     WHERE kind='assistant_change_work' AND item_id=$4`,[result.id,context.authorizationRevision??null,nowIso,task.id]);
    }
    return result;
   });
@@ -403,12 +585,14 @@ export class AssistantChangeFeed {
  }
  /** Settle an unclaimed automatic change item directly with an empty result when
   * host inspection confirms it has no readable content or prior cards to review. */
- async settleEmpty(taskId:string,result:{cardIds:string[];commitmentIds:string[]}={cardIds:[],commitmentIds:[]}){
+ async settleEmpty(taskId:string,result:{cardIds:string[];commitmentIds:string[]}={cardIds:[],commitmentIds:[]},
+  guard?:{revision:number;check:()=>Promise<boolean>}){
   return await this.transaction(async()=>{
    const row=await this.store.db.get("SELECT NULLIF(revision,'') AS started_batch FROM pipeline_work_queue WHERE kind='assistant_change_work' AND item_id=$1",[taskId]);
    if(!row||row.started_batch)return false;
    const task=await this.tasks.get(taskId);
    if(!['waiting','blocked'].includes(task.state))return false;
+   if(guard&&(guard.revision!==task.revision||!(await this.ready([taskId])).length||!await guard.check()))return false;
    const input=await this.tasks.input<AssistantChangeInput>(task.id,task.revision,this.assertCurrent);
    await this.tasks.saveResult(task.id,task.revision,result,{version:1,complete:true,ids:input.evidenceIds},this.assertCurrent);
    await this.store.db.run("UPDATE pipeline_work_queue SET current=true,metadata_json=jsonb_set(metadata_json,'{needs_review}','0'),updated_at=$1 WHERE kind='assistant_change_work' AND item_id=$2",[new Date().toISOString(),task.id]);
@@ -438,16 +622,18 @@ export class AssistantChangeFeed {
  /** When a coalesced multi-item batch fails processing, release its work items
   * back to unclaimed deferred state so they can be retried individually without
   * one failing item permanently blocking sibling items. Single-item batches
-  * remain claimed and blocked for explicit owner retry. */
- async releaseForSplit(batchId:string,onRelease?:()=>void|Promise<void>):Promise<string[]>{
+  * remain claimed for owner retry unless the composed grant was revoked.
+  * Unclaimed blocked rows require an isolated review, even after restart. */
+ async releaseForSplit(batchId:string,onRelease?:()=>void|Promise<void>,reason:'failure'|'revoked'|'invalidated'='failure'):Promise<string[]>{
   const workId='batch:'+batchId;
   if(this.control.isAutomaticWorkActive(workId))return [];
   const released=await this.transaction(async()=>{
-   const rows=await this.store.db.all("SELECT item_id AS task_id FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=$1",[batchId]) as {task_id:string}[];
-   if(rows.length<=1)return [];
+   const rows=await this.store.db.all<{task_id:string;current:boolean}>("SELECT item_id AS task_id,current FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=$1",[batchId]);
+   if(rows.length<=1&&reason==='failure')return [];
    const ids:string[]=[],nowIso=new Date().toISOString();
    for(const row of rows){
     const task=await this.tasks.get(row.task_id);
+    if(reason==='invalidated'&&(!row.current||task.state!=='running'))continue;
     if(task.state!=='running'&&task.state!=='blocked')continue;
     if(task.state==='running')await this.tasks.setState(task.id,task.revision,'blocked');
     await this.store.db.run("UPDATE pipeline_work_queue SET revision='',metadata_json=jsonb_set(metadata_json,'{started_batch}','null'),updated_at=$1 WHERE kind='assistant_change_work' AND item_id=$2 AND revision=$3",[nowIso,task.id,batchId]);

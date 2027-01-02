@@ -24,7 +24,7 @@ import {notificationSettingsSchema,type NotificationSettings} from './notificati
 import {allocateSequence,type PgTransaction} from './pg-database.js';
 import {lockEvidence} from './pg-evidence.js';
 import {moteText} from './i18n.js';
-import {currentObservation,originalMail,reviewCondition} from './assistant-review-facts.js';
+import {currentObservation,futureReviewDate,originalMail,reviewCondition} from './assistant-review-facts.js';
 import {DEFAULT_ASSISTANT_SETTINGS} from './assistant-configuration.js';
 
 const utc=(column:string)=>`to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
@@ -1344,20 +1344,6 @@ export class AssistantCards {
    return {items,nextCursor:found.length>selected.limit&&last?this.historyCursor(card,selected.scope,last.version):null};
   });
  }
- private hasFutureDueText(dueText:string|undefined,nowMs:number):boolean{
-  if(!dueText)return false;
-  const iso=/(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/.exec(dueText);
-  if(iso){
-   const ms=Date.UTC(Number(iso[1]),Number(iso[2])-1,Number(iso[3]),23,59,59);
-   if(Number.isFinite(ms)&&ms>nowMs)return true;
-  }
-  const zh=/(\d{4})年(\d{1,2})月(\d{1,2})日?/.exec(dueText);
-  if(zh){
-   const ms=Date.UTC(Number(zh[1]),Number(zh[2])-1,Number(zh[3]),23,59,59);
-   if(Number.isFinite(ms)&&ms>nowMs)return true;
-  }
-  return false;
- }
  private async cardPrimaryCapture(body:Body):Promise<CaptureRecord|undefined>{
   const first=body.evidence[0];
   if(!first)return undefined;
@@ -1448,9 +1434,12 @@ export class AssistantCards {
    }
    const snapshot=await this.versionRow(row.id,row.current_version);
    if(!snapshot?.private_json||snapshot.stale)continue;
+   // A newly offered deliverable or ongoing topic gets one review window
+   // from publication. Reading or snoozing it does not restart that window.
+   if((row.kind==='suggestion'||row.kind==='topic')&&nowMs-Date.parse(row.created_at)<maxAgeMs)continue;
    let body:Body;
    try{body=this.payload(snapshot);}catch{continue;}
-   if(this.hasFutureDueText(body.recording?.dueText,nowMs))continue;
+   if(futureReviewDate(body.recording?.dueText,nowMs,options.timeZone))continue;
    const progressAt=body.recording?.lastProgress?.at?Date.parse(body.recording.lastProgress.at):NaN;
    if(Number.isFinite(progressAt)&&nowMs-progressAt<maxAgeMs)continue;
    const capture=await this.cardPrimaryCapture(body);

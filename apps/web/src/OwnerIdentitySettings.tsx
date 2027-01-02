@@ -271,7 +271,7 @@ export function OwnerIdentitySettings({api}:{api:Api}){
         {moteText('历史回溯窗口（天）')}
         <input type="number" min={1} max={365} value={backfillDays} disabled={busy||!config.data}
           onChange={event=>{setBackfillDays(Number(event.target.value));setDirtyAssistant(true);}}/>
-        <small>{moteText('超过该天数的历史导入资料仅保留在搜索与记忆中，不自动生成点子或待确认问题。')}</small>
+        <small>{moteText('优先整理近期资料。更早的资料也可用于发现长期有用的点子和仍在进行的工作，不会触发过期提醒。')}</small>
       </label>
 
       <label className="preference-field">

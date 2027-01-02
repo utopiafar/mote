@@ -4,6 +4,7 @@ import {lockEvidence} from './pg-evidence.js';
 import type {Memory} from './memory-schema.js';
 import type {FileObservation} from './file-observations.js';
 import {readyFrom} from './assistant-discovery.js';
+import {visibleCaptureSql} from './file-access.js';
 
 export type FollowupPolicy={
   autoOn:boolean;
@@ -35,11 +36,15 @@ async function eligible(db:PgDatabase,policy:FollowupPolicy,selection:{tasks:str
     WHERE ${filter} AND w.kind='assistant_change_work' AND w.current
       AND t.kind='assistant.change' AND t.state IN ('waiting','running','blocked')
       AND h.current AND (h.metadata_json->>'sequence')::bigint >= COALESCE((h.metadata_json->>'min_visible_sequence')::bigint,1)
+      AND (s.id IS NULL OR (s.enabled AND NOT s.excluded))
       AND (w.metadata_json->>'capture_id' IS NULL OR (c.id IS NOT NULL AND NOT c.privacy_excluded
+        AND c.canonical_item_id IS NULL AND ${visibleCaptureSql(db,'c',true)}
         AND NOT COALESCE((c.payload_json#>>'{privacy,excluded}')::boolean,false)))
-      AND w.content_text<>ALL($2::text[]) AND s.kind IS DISTINCT FROM 'upload'
+      AND w.content_text<>ALL($2::text[])
     ORDER BY t.id,w.id`,['batch' in selection?selection.batch:'tasks' in selection?selection.tasks:selection.deferred,policy.excludedSourceIds,...('batch' in selection?[selection.followup]:[])]);
-  return rows.filter(row=>!isHistoricalContentBackfill({contentAt:row.content_at?.toISOString(),ingestedAt:row.ingested_at.toISOString(),
+  // The recent-work counter need not enumerate an entire imported archive.
+  // Once a review starts, its progress and explicit retry remain visible.
+  return rows.filter(row=>row.state!=='waiting'||row.followup==='blocked'||!isHistoricalContentBackfill({contentAt:row.content_at?.toISOString(),ingestedAt:row.ingested_at.toISOString(),
     title:row.title??undefined,modifiedAt:row.modified_at??undefined,timeZone:row.zone??policy.timeZone},policy.maxAgeMs));
 }
 
@@ -49,6 +54,26 @@ async function eligible(db:PgDatabase,policy:FollowupPolicy,selection:{tasks:str
 export class AssistantFollowupStorage {
  private readonly db:PgDatabase;
  constructor(store:{db:PgDatabase}){this.db=store.db;}
+
+ async historyDue(){
+  return Number((await this.db.get("SELECT value FROM runtime_state WHERE key='assistant-recent-batches'"))?.value??0)>=7;
+ }
+ /** Read only admission metadata when the batch's private context has been
+  * withdrawn. Original change receipts survive retirement of a batch. */
+ async admission(taskId:string,batchId:string){
+  const task=await this.db.get<{revision:number|null;sources:string[]}>(`SELECT COALESCE((input_json->>'authorizationRevision')::int,
+   (SELECT min((metadata_json->>'authorization_revision')::int) FROM pipeline_work_queue
+     WHERE kind='assistant_change_work' AND revision=$2 AND current)) AS revision,
+   ARRAY(SELECT content_text FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=$2 AND current) AS sources
+   FROM task_records WHERE id=$1 AND kind='assistant.followup'
+    AND (input_json->'admission'->>'kind'='automatic' OR state='stale')`,[taskId,batchId]);
+  if(task)return {revision:task.revision??undefined,sources:task.sources};
+ }
+ async recordTurn(history:boolean){
+  await this.db.run(`INSERT INTO runtime_state(key,value) VALUES('assistant-recent-batches',$1)
+   ON CONFLICT(key) DO UPDATE SET value=CASE WHEN excluded.value='0' THEN '0'
+    ELSE least(runtime_state.value::int+1,7)::text END,updated_at=now()`,[history?'0':'1']);
+ }
 
  async retryPage({claimed,after}:{claimed:boolean;after:string}){
   const sql=claimed?`SELECT b.id,f.id AS followup FROM pipeline_work_queue w
@@ -187,10 +212,6 @@ export class AssistantFollowupStorage {
    ) SELECT m.id,l.successor AS "supersededBy",m.json->>'fingerprint' AS fingerprint,
      m.json->>'status' AS status,m.json->'correction' AS correction FROM links l JOIN memories m ON m.id=l.id`,[ids]);
   return new Map(rows.map(row=>[row.id,row]));
- }
- async uploadSources(){
-  const rows=await this.db.all<{id:string}>("SELECT id FROM sources WHERE kind='upload' AND config_json->>'id' IS NOT NULL");
-  return new Set(rows.map(row=>row.id));
  }
  /** Anchors created by this revision, excluding inherited Coding blocks. */
  async revisionAnchors(materialId:string,revision:string){

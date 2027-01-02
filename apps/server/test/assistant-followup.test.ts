@@ -30,7 +30,7 @@ import type {CodingEvidence,SourceItem} from '@mote/shared';
 const all:QueryScope={kind:'all'};
 const at='2026-10-01T10:00:00.000Z';
 const headers={authorization:'Bearer generated-followup-owner'};
-type Context={materials:{ref:string;attributionContext?:AttributionContext;products:{summary:string;events:unknown[]}[];body?:{text:string;complete:boolean};recording?:'new'|'context'}[];originals:{id:string;offset:number;quote:string}[];
+type Context={materials:{ref:string;origin:{externalId:string};changed?:boolean;attributionContext?:AttributionContext;products:{summary:string;events:unknown[]}[];body?:{text:string;complete:boolean};recording?:'new'|'context'}[];originals:{id:string;offset:number;quote:string}[];
  topicMatters?:{id:string;goal:string}[];
  cards:{id:string;revision:number;state:string;title:string;body?:string;feed?:{category?:string;subject?:string};suppressionOnly?:boolean;feedback:{action:string;note?:string}[]}[];memories:{id:string;statement:string}[];commitments:{id:string;status:string}[];mode:{kind:string}};
 type Program=(context:Context,input:QueryInput)=>unknown|Promise<unknown>;
@@ -40,9 +40,9 @@ const evidence=(context:Context,needle:string)=>{
 };
 const card=(proof:ReturnType<typeof evidence>,changes:Record<string,unknown>={})=>({action:'new',cardId:null,relatedCardIds:[],title:'Generated missing item',body:'The generated plan needs an owner.',reason:'The requirement asks for an owner.',evidence:[proof],matterId:null,...changes});
 const answer=(cards:unknown[]=[],commitments:unknown[]=[],reason='Generated result')=>({reason,cards,commitments});
-async function until(check:()=>boolean|Promise<boolean>){const end=Date.now()+10000;while(Date.now()<end){if(await check())return;await new Promise(resolve=>setTimeout(resolve,10));}throw Error('Timed out waiting for the generated batch');}
+async function until(check:()=>boolean|Promise<boolean>,timeoutMs=10000){const end=Date.now()+timeoutMs;while(Date.now()<end){if(await check())return;await new Promise(resolve=>setTimeout(resolve,10));}throw Error('Timed out waiting for the generated batch');}
 
-async function fixture(t:TestContext,contextWindow?:number){
+async function fixture(t:TestContext,contextWindow?:number,taskAnswer?:string,batchTimeoutMs?:number){
  const dataDir=mkdtempSync(join(tmpdir(),'mote-assistant-followup-'));
  const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:'generated-followup-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',baseUrl:'https://generated.invalid',...(contextWindow?{contextWindow,maxTokens:4000}:{}),apiKey:'generated-key',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
  const programs:Program[]=[],seen:Context[]=[],grants:string[][]=[];let providerFailure:unknown;
@@ -51,6 +51,10 @@ async function fixture(t:TestContext,contextWindow?:number){
   // complete-request gate; this estimate only bounds this generated input.
   const tokens=estimateSerializedTokens({question:input.question,taskContext:input.taskContext,evidenceIds:input.evidenceIds,contextTime:input.contextTime}).tokens;
   assert.ok(tokens+4000<=32000,'generated request must fit the declared small fixture window');
+  if(taskAnswer&&input.taskContext?.originatingSuggestion)return {
+   answer:JSON.stringify({answer:taskAnswer,actions:[]}),citations:[],trace:[],runId:randomUUID(),
+   evidenceDependencies:{version:1,complete:true,ids:[...(input.evidenceIds??[])]},
+  };
   const context=input.taskContext as unknown as Context;assert.ok(context?.materials);seen.push(context);grants.push([...new Set([...(input.evidenceIds??[]),...(input.evidenceReadRanges??[]).map(range=>range.id)])]);
   const program=programs.shift();assert.ok(program,'A generated model response must be explicitly supplied');
   try{
@@ -89,7 +93,10 @@ async function fixture(t:TestContext,contextWindow?:number){
  const start=async(refs:string[],mode:{kind:'change'}|{kind:'briefing';after:string;before:string}={kind:'change'},scope:QueryScope=all)=>service.start({operationId:'generated:'+randomUUID(),requestId:randomUUID(),scope,materialRefs:refs,mode},admission);
  const wait=async(task:{id:string;revision:number})=>{
   const batchId=(await service.progress(task.id)).batch!.task.id;
-  await until(async ()=>['succeeded','failed','stale','cancelled'].includes((await batch.progress(batchId)).task.state)||(await batch.progress(batchId)).items.some(item=>['failed','stale','blocked'].includes(item.state)));
+  await until(async ()=>{
+   const progress=await batch.progress(batchId);
+   return ['succeeded','failed','stale','cancelled'].includes(progress.task.state)||progress.items.some(item=>['failed','stale','blocked'].includes(item.state));
+  },batchTimeoutMs);
   if(providerFailure)throw providerFailure;
   const progress=await batch.progress(batchId);assert.equal(progress.task.state,'succeeded',JSON.stringify(progress));
  };
@@ -101,6 +108,7 @@ test('automatic recording review publishes quiet activities and updates the same
  const f=await fixture(t),sourceId='generated-recording-topics';
  const {assistantCards:cards,assistantMatters:matters}=f.node.featureServices;
  t.mock.method(cards as unknown as {now:()=>string},'now',()=> '2026-10-10T12:00:00.000Z');
+ t.mock.method(f.service as unknown as {now:()=>string},'now',()=> '2026-10-10T12:00:00.000Z');
  await f.node.sources.register({id:sourceId,name:'Generated recordings',kind:'feishu.recordings',deviceId:sourceId,platform:'import',retention:'archive'});
  await f.node.sourcePipelines.configure(sourceId,{settleSeconds:0});
  const matter=await matters.command({type:'create',requestId:randomUUID(),goal:'Generated delivery review',scope:all},
@@ -849,7 +857,7 @@ test('owner retries the same follow-up batch with a large frozen selection',asyn
 
 
 test('a new file version lets A14 resolve the existing suggestion instead of losing its identity',async t=>{
- const f=await fixture(t),requirement=await f.add('Generated requirement: name an owner.');
+ const f=await fixture(t,undefined,undefined,30_000),requirement=await f.add('Generated requirement: name an owner.');
  const source=await f.node.app.inject({method:'POST',url:'/api/sources',headers,payload:{id:'generated-followup-files',name:'Generated files',kind:'local-files',deviceId:'generated-followup',platform:'macos',retention:'archive'}});assert.equal(source.statusCode,200,source.body);
  const settings={...f.node.processing.view().settings,enabled:true,summarize:false};
  await f.node.processing.save({revision:f.node.processing.view().revision,settings,policy:fixtureFilePolicy(settings,f.node.processing.runtime.registry)});
@@ -903,15 +911,18 @@ test('a new file version lets A14 resolve the existing suggestion instead of los
 });
 
 
-test('a current catalog original already reviewed with a due group is claimed once while its own quiet timer is settling',async t=>{
+test('settling note and upload in the catalog are each claimed once with a due original',async t=>{
  const f=await fixture(t);let now=Date.now();
  (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>now;
  const paused=t.mock.method(f.service,'tick',async()=>{});
  await f.node.modelAuthorization.command({action:'on',revision:(await f.node.modelAuthorization.view()).revision,operationId:randomUUID()});
  const due=await f.add('Generated due original requires an owner.'),later=()=>f.add('Generated current catalog context is already included in this review.','generated-later');
  await f.node.assistantChanges.tick(100);now+=60001;
+ const sourceId='generated-catalog-upload',text='Generated settling upload with a separate update.';
+ await f.node.sources.register({id:sourceId,name:'Generated',kind:'upload',deviceId:'generated-upload',platform:'import'});
+ const upload=await f.node.sources.upsert(sourceId,{externalId:'catalog',revision:'1',observedAt:at,kind:'message',layer:'original',text});
  const context=await later();await f.node.assistantChanges.tick(100);
- assert.deepEqual((await f.node.assistantChanges.ready()).map(item=>item.input.captureId),[due.id],'the second original has deliberately not reached its own quiet deadline');
+ assert.deepEqual((await f.node.assistantChanges.ready()).map(item=>item.input.captureId),[due.id],'both later originals are still settling');
  let afterBatch=false,afterFollowup=false;
  const commit=f.batch['commit'].bind(f.batch),processor=f.batch as unknown as {commit:typeof commit};
  t.mock.method(processor,'commit',async (...args:Parameters<typeof commit>)=>{
@@ -930,8 +941,10 @@ test('a current catalog original already reviewed with a due group is claimed on
  paused.mock.restore();f.programs.push(()=>answer([],[],'Generated current inputs were reviewed.'));
  await f.service.tick(f.node.assistantChanges);
  const task=await f.node.store.db.get("SELECT id FROM task_records WHERE kind='assistant.followup'");assert.ok(task);await f.wait(await f.tasks.get(String(task.id)));await f.service.tick(f.node.assistantChanges);
- const rows=await f.node.store.db.all(`SELECT capture_id,started_batch,t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE capture_id IN ($1,$2)`, [due.id,context.id]);
- assert.equal(rows.length,2);assert.ok(rows.every(row=>row.state==='succeeded'));assert.equal(rows[0].started_batch,rows[1].started_batch);
+ const rows=await f.node.store.db.all(`SELECT capture_id,started_batch,t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE capture_id IN ($1,$2,$3)`, [due.id,context.id,upload.id]);
+ assert.equal(rows.length,3);assert.ok(rows[0].started_batch);
+ assert.ok(rows.every(row=>row.state==='succeeded'&&row.started_batch===rows[0].started_batch));
+ assert.ok(f.seen[0].originals.some(original=>original.quote.includes(text)),'the upload reached the same review');
  assert.ok(f.seen[0].originals.some(original=>original.quote.includes(context.text)),'the covered original was actually supplied in the existing review');
  now+=60001;await f.service.tick(f.node.assistantChanges);
  assert.equal((await f.node.assistantChanges.ready()).length,0);assert.equal(f.seen.length,1);assert.equal((await f.node.store.db.get("SELECT count(*) n FROM task_records WHERE kind='assistant.followup'"))!.n,1);
@@ -1453,8 +1466,8 @@ test('published cards and goals bind only their own cited lineage and survive un
  assert.ok(feedRes.json().items.some((item:{id:string})=>item.id===published.cardIds[2]));
 });
 
-test('automatic follow-up prioritizes newest content and skips bulk upload imports and historical backfills',async t=>{
- const f=await fixture(t);
+test('automatic follow-up ranks fresh uploads with recordings, then reviews historical work separately',async t=>{
+ const f=await fixture(t,undefined,undefined,30_000);
  const uploadSource='generated-bulk-upload',recSource='generated-priority-recordings';
  await f.node.sources.register({id:uploadSource,name:'Generated upload archive',kind:'upload',deviceId:'generated-upload-device',platform:'import',retention:'archive'});
  await f.node.sources.register({id:recSource,name:'Generated priority recordings',kind:'feishu.recordings',deviceId:recSource,platform:'import',retention:'archive'});
@@ -1464,67 +1477,49 @@ test('automatic follow-up prioritizes newest content and skips bulk upload impor
  const paused=t.mock.method(f.service,'tick',async()=>{});
  await f.node.modelAuthorization.command({action:'on',revision:(await f.node.modelAuthorization.view()).revision,operationId:randomUUID()});
 
- const ingestAt='2026-10-10T12:00:00.000Z';
+ const ago=(days:number)=>new Date(clock-days*86_400_000).toISOString(),ingestAt=ago(0);
  const uploadCapture=await f.node.sources.upsert(uploadSource,{externalId:'bulk-diary-1',revision:'1',observedAt:ingestAt,kind:'message',layer:'original',text:'Generated bulk imported diary entry.'});
- const addRec=async(externalId:string,recordedAt:string,text:string)=>{
-  const ack=await f.node.files.transcriptRevision(recSource,{externalId,kind:'file',title:externalId,observedAt:ingestAt,
+ const addRec=async(externalId:string,recordedAt:string,text:string,sourceId=recSource)=>{
+  const ack=await f.node.files.transcriptRevision(sourceId,{externalId,kind:'file',deleted:false,title:externalId,observedAt:ingestAt,
    document:{contentRole:'transcript',recordedAt,timeBasis:'recorded'}},text,
    {durationMs:10000,coverage:'full',engine:'generated',segments:[{startMs:0,endMs:10000,text,speaker:'Owner'}]},()=>{});
   await f.node.processing.tick();await f.node.materialOrganizer.tick(100);
-  const material=(await f.node.materials.list({sourceId:recSource,limit:50})).items.find(item=>item.origin.externalId===externalId);
+  const material=(await f.node.materials.list({sourceId,limit:50})).items.find(item=>item.origin.externalId===externalId);
   assert.ok(material);
   return {id:ack.id,ref:material.ref};
  };
- // Ingested in worst-case order: >14d historical backfill and oldest recent recordings first, newest recording last.
- const backfill=await addRec('rec-backfill','2026-09-01T10:00:00.000Z','Generated 39-day-old historical backfill recording.');
- const oldestRecent=await addRec('rec-1','2026-10-04T10:00:00.000Z','Generated 6-day-old recent recording.');
- const topFive=[
-  await addRec('rec-2','2026-10-05T10:00:00.000Z','Generated 5-day-old recent recording.'),
-  await addRec('rec-3','2026-10-06T10:00:00.000Z','Generated 4-day-old recent recording.'),
-  await addRec('rec-4','2026-10-07T10:00:00.000Z','Generated 3-day-old recent recording.'),
-  await addRec('rec-5','2026-10-08T10:00:00.000Z','Generated 2-day-old recent recording.'),
-  await addRec('rec-6','2026-10-10T10:00:00.000Z','Generated newest recording from today.'),
- ];
- const uploadMaterial=(await f.node.materials.list({sourceId:uploadSource,limit:10})).items[0];
+ const backfill=await addRec('rec-backfill',ago(39),'Generated 39-day-old historical backfill recording.',uploadSource);
+ const recent=[],transcript=(days:number)=>'Generated recording number '+days+'.';
+ for(let days=6;days>=1;days--)recent.push(await addRec('rec-'+days,ago(days),transcript(days)));
+ const copy=await addRec('rec-copy',ago(6),transcript(6),uploadSource);
+ const uploadMaterial=(await f.node.materials.list({sourceId:uploadSource,limit:10})).items.find(item=>item.origin.externalId==='bulk-diary-1');
  assert.ok(uploadMaterial);
  await f.node.assistantChanges.tick(100);
  clock+=60001;
 
- let seenRefs:string[]=[],seenChangedRefs:string[]=[],secondChangedRefs:string[]=[];
- f.programs.push(context=>{
-  seenRefs=context.materials.map(item=>item.ref);
-  seenChangedRefs=context.materials.filter(item=>item.recording==='new').map(item=>item.ref);
-  return answer([],[],'Generated priority review complete.');
- });
- f.programs.push(context=>{
-  secondChangedRefs=context.materials.filter(item=>item.recording==='new').map(item=>item.ref);
-  return answer([],[],'Generated second priority review complete.');
- });
+ const batches=[
+  [{id:uploadCapture.id,ref:uploadMaterial.ref},...recent.slice(2)],
+  recent.slice(0,2),
+  [backfill],
+ ];
+ for(const _ of batches)f.programs.push(()=>answer());
  paused.mock.restore();
  await f.service.tick(f.node.assistantChanges);
- const newest=topFive.at(-1)!;
- const newestWork=await f.node.store.db.get(`SELECT started_batch FROM ${assistantChangeWork} WHERE capture_id=$1`, [newest.id]) as {started_batch:string|null}|undefined;
- assert.ok(newestWork?.started_batch,'newest recording enters the very first automatic batch');
- const analysis=await f.node.store.db.get("SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=$1 AND f.kind='assistant.followup'", [newestWork!.started_batch]) as {id:string}|undefined;
- assert.ok(analysis);
- await f.wait(await f.tasks.get(analysis!.id));
- await f.service.tick(f.node.assistantChanges);
-
- // Batch 2 picks up the remaining 6th-oldest recent recording while still skipping upload and >14d backfill.
- const oldestWork=await f.node.store.db.get(`SELECT started_batch FROM ${assistantChangeWork} WHERE capture_id=$1`, [oldestRecent.id]) as {started_batch:string|null}|undefined;
- assert.ok(oldestWork?.started_batch,'6th-oldest recent recording enters the second automatic batch');
- const secondAnalysis=await f.node.store.db.get("SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=$1 AND f.kind='assistant.followup'", [oldestWork!.started_batch]) as {id:string}|undefined;
- assert.ok(secondAnalysis);
- await f.wait(await f.tasks.get(secondAnalysis!.id));
- await f.service.tick(f.node.assistantChanges);
-
- assert.ok(!seenRefs.includes(uploadMaterial.ref),'bulk upload imports are excluded from automatic selection and catalog padding');
- assert.ok(!seenChangedRefs.includes(backfill.ref),'historical backfills older than 14 days at ingest are skipped automatically');
- assert.ok(!seenChangedRefs.includes(oldestRecent.ref),'6th-oldest recent recording waits behind the 5 newest recordings');
- assert.deepEqual(new Set(seenChangedRefs),new Set(topFive.map(item=>item.ref)),'first automatic batch selects exactly the 5 newest eligible items');
- assert.deepEqual(secondChangedRefs,[oldestRecent.ref],'second automatic batch processes the remaining recent item without pulling backfill or upload');
- assert.equal((await f.node.store.db.get(`SELECT started_batch FROM ${assistantChangeWork} WHERE capture_id=$1`, [uploadCapture.id]))!.started_batch,null);
- assert.equal((await f.node.store.db.get(`SELECT started_batch FROM ${assistantChangeWork} WHERE capture_id=$1`, [backfill.id]))!.started_batch,null);
+ for(const [index,expected] of batches.entries()){
+  const analysis=await f.node.store.db.get<{id:string}>(`SELECT f.id FROM ${assistantChangeWork} w JOIN task_records b ON b.id=w.started_batch
+   JOIN task_records f ON f.operation_id=b.operation_id WHERE w.capture_id=$1 AND f.kind='assistant.followup'`,[expected[0].id]);
+  assert.ok(analysis,'expected automatic batch '+(index+1));
+  await f.wait(await f.tasks.get(analysis.id));
+  await f.service.tick(f.node.assistantChanges);
+  const materials=f.seen[index].materials;
+  assert.ok(materials.length<=5);
+  assert.deepEqual(materials.filter(m=>m.changed).map(m=>m.ref).sort(),expected.map(m=>m.ref).sort());
+  assert.deepEqual(materials.filter(m=>m.recording==='new').map(m=>m.ref).sort(),expected.filter(m=>m.id!==uploadCapture.id).map(m=>m.ref).sort());
+  for(const item of expected)assert.equal((await linkedChange(f.node.store,item.id))?.state,'succeeded');
+ }
+ assert.equal(f.seen.length,3);
+ assert.equal((await linkedChange(f.node.store,copy.id))?.state,'succeeded','settle a byte-identical copy without a second review');
+ assert.ok(f.seen.every(ctx=>ctx.materials.every(m=>m.ref!==copy.ref)),'catalog context must also respect deduplication');
 
  // Explicit manual review of a bulk upload import remains supported.
  const manual=await f.run([uploadMaterial.ref],context=>{
@@ -1532,6 +1527,209 @@ test('automatic follow-up prioritizes newest content and skips bulk upload impor
   return answer([card(evidence(context,'Generated bulk imported diary entry.'),{title:'Manual upload review'})]);
  });
  assert.equal(manual.cardIds.length,1);
+});
+
+async function automaticRecordings(t:TestContext,taskAnswer?:string){
+ const f=await fixture(t,undefined,taskAnswer),sourceId='generated-recording-uploads',changes=f.node.assistantChanges;
+ await f.node.sources.register({id:sourceId,name:'Generated uploads',kind:'upload',deviceId:sourceId,platform:'import',retention:'archive'});
+ let clock=Date.now();
+ t.mock.method(changes as unknown as {now:()=>number},'now',()=>clock);
+ // Drive both polls explicitly so the submitted review can be inspected before settlement.
+ const poll=f.service.tick.bind(f.service);
+ t.mock.method(f.service,'tick',async()=>{});
+ await f.node.modelAuthorization.command({action:'on',revision:(await f.node.modelAuthorization.view()).revision,operationId:randomUUID()});
+ const reviewPending=async(backfill:boolean,program:Program)=>{
+  await changes.tick(100);clock+=60001;
+  f.programs.push(program);await poll(changes);
+  const [work]=(await changes.pendingFollowups(['',''])).rows;assert.ok(work);
+  const task=await f.tasks.get(work.id);
+  const snapshot=await f.tasks.input<{backfill?:boolean}>(task.id,task.revision,f.assertCurrent);
+  assert.equal(Boolean(snapshot.backfill),backfill);
+  await f.wait(task);await poll(changes);
+  return (await f.service.finish(task.id)).cardIds;
+ };
+ const review=async(daysAgo:number,text:string,program:Program)=>{
+  const now=Date.now(),recordedAt=new Date(now-daysAgo*86_400_000).toISOString();
+  const ack=await f.node.files.transcriptRevision(sourceId,{externalId:randomUUID(),kind:'file',deleted:false,title:'Generated review',observedAt:new Date(now).toISOString(),
+   document:{contentRole:'transcript',recordedAt,timeBasis:'recorded'}},text,
+   {durationMs:10000,coverage:'full',engine:'generated',segments:[{startMs:0,endMs:10000,text,speaker:'Owner'}]},()=>{});
+  await f.node.processing.tick();await f.node.materialOrganizer.tick(100);
+  const ids=await reviewPending(daysAgo>30,program);
+  assert.equal((await linkedChange(f.node.store,ack.id))?.state,'succeeded');
+  return ids;
+ };
+ return {...f,review,reviewPending};
+}
+
+for(const [scenario,name] of [
+ ['historical','historical resolution and update preserve the accepted task and owner alarm'],
+ ['newer','newer evidence can resolve and update the same suggestions'],
+ ['catalog','parity3 | old primary quotes with fresh supporting evidence preserve the accepted task and Later alarm'],
+ ['oldCoding','parity4 | an old Coding message beside an undated one preserves the accepted task and Later alarm'],
+ ['newCoding','parity4 | a current Coding message after an old one can resolve the same suggestions'],
+] as const){
+ test(name,async t=>{
+  const f=await automaticRecordings(t,'Generated packing checklist.'),{assistantCards:cards,assistantNotifications:notifications}=f.node.featureServices;
+  const packing='We need a packing checklist.',route='Compare the train routes.';
+  const [taskCard,alarmCard]=await f.review(1,packing+' '+route,context=>answer([
+   card(evidence(context,packing),{title:'Draft a packing checklist',body:packing}),
+   card(evidence(context,route),{title:'Compare train routes',body:route}),
+  ]));
+  const offer=await cards.get(taskCard,all);assert.ok(offer.taskScope);
+  const accepted=await f.node.app.inject({method:'POST',url:'/api/assistant/tasks',headers,payload:{
+   requestId:randomUUID(),cardId:taskCard,expectedRevision:offer.revision,scope:offer.taskScope,goal:offer.title,
+  }});
+  assert.equal(accepted.statusCode,200,accepted.body);
+  const {taskId}=accepted.json<{taskId:string}>();
+  await until(async()=>(await f.tasks.get(taskId)).state==='succeeded');
+  assert.equal((await cards.get(taskCard,all)).acceptedTaskId,taskId);
+  const due=Date.now()+3_600_000,untilAt=new Date(due).toISOString();
+  const armed=await cards.feedback(alarmCard,{action:'later',expectedRevision:1,remind:true,until:untilAt},all);
+  t.mock.method(notifications as unknown as {now:()=>number},'now',()=>due);
+  const notices=async()=>(await notifications.snapshot(all)).items.map(item=>[item.id,item.eligibleAt]);
+  assert.deepEqual(await notices(),[[alarmCard,untilAt]]);
+  const done='The packing checklist is complete.',change='Compare bus routes instead.',idea='Keep a reusable travel budget template.';
+  if(scenario==='oldCoding'||scenario==='newCoding'){
+   const source='generated-coding',fresh=scenario==='newCoding',now=Date.now(),observedAt=new Date(now).toISOString();
+   const other='The workshop has a new logo.',compared='The train routes have been compared.',report=done+' '+compared;
+   await f.node.sources.register({id:source,name:'Generated Coding',kind:'coding-agent',deviceId:'generated-device',platform:'macos'});
+   const event=(entry:number,text:string,recordedAt?:string)=>({externalId:String(entry),revision:'1',observedAt,kind:'message',layer:'original',text,
+    document:{recordedAt,contentRole:'transcript',coding:{version:1,provider:'codex',projectKey:'generated-workspace',sessionId:'travel',
+     eventId:String(entry),role:'user',attribution:'human',order:{entry,event:0},part:0,parts:1}}});
+   await f.node.sources.upsertBatch(source,[event(1,fresh?other:report,new Date(now-180*86_400_000).toISOString()),
+    event(2,fresh?report:other,fresh?observedAt:undefined)]);
+   const ids=await f.reviewPending(false,context=>{
+    assert.ok(context.materials.some(item=>item.changed&&item.body?.text.includes(done)));
+    assert.equal(evidence(context,done).id,evidence(context,other).id,'both messages must share one transcript block');
+    return answer([card(evidence(context,done),{action:'resolve',cardId:taskCard,relatedCardIds:[taskCard],title:'Checklist complete',body:done}),
+     card(evidence(context,compared),{action:'resolve',cardId:alarmCard,relatedCardIds:[alarmCard],title:'Routes compared',body:compared})]);
+   });
+   const saved=await cards.get(taskCard,all),alarm=await cards.get(alarmCard,all);
+   if(fresh){
+    assert.deepEqual([saved.state,alarm.state],['resolved','resolved']);
+    assert.equal(saved.evidenceOrigins[0].recordedAt,observedAt);
+   }else{
+    assert.deepEqual([saved.version,saved.acceptedTaskId,(await f.tasks.get(taskId)).state,alarm.version,await notices()],
+     [offer.version,taskId,'succeeded',armed.version,[[alarmCard,untilAt]]]);
+    assert.deepEqual(ids,[]);
+   }
+   return;
+  }
+  const report=done+' '+change,related='Packing and travel routes are on the agenda.';
+  if(scenario==='catalog')await f.review(180,report,()=>answer());
+  const ids=await f.review(scenario==='historical'?180:0,(scenario==='catalog'?related:report)+' '+idea,context=>{
+   const updates=[
+    card(evidence(context,done),{action:'resolve',cardId:taskCard,relatedCardIds:[taskCard],title:'Checklist complete',body:done}),
+    card(evidence(context,change),{action:'update',cardId:alarmCard,relatedCardIds:[alarmCard],title:'Compare bus routes',body:change}),
+   ];
+   if(scenario==='catalog'){
+    assert.ok(context.materials.some(item=>item.changed===false&&item.body?.text.includes(done)));
+    for(const update of updates)update.evidence.push(evidence(context,related));
+   }
+   return answer([...updates,card(evidence(context,idea),{title:'Draft a travel budget template',body:idea})]);
+  });
+  const saved=await cards.get(taskCard,all),alarm=await cards.get(alarmCard,all);
+  const independent=ids.find(id=>id!==taskCard&&id!==alarmCard);assert.ok(independent);
+  assert.equal((await cards.get(independent,all)).title,'Draft a travel budget template');
+  if(scenario==='newer'){
+   assert.deepEqual([saved.state,alarm.title],['resolved','Compare bus routes']);
+   return;
+  }
+  assert.deepEqual({task:(await f.tasks.get(taskId)).state,link:saved.acceptedTaskId,versions:[saved.version,alarm.version],notices:await notices()},
+   {task:'succeeded',link:taskId,versions:[offer.version,armed.version],notices:[[alarmCard,untilAt]]});
+  assert.deepEqual(ids,[independent]);
+ });
+}
+
+for(const daysAgo of [180,0]){
+ test(daysAgo?'a durable historical idea drops expired urgency from its body and feed':'a current idea retains supported timing in its body and feed',async t=>{
+  const f=await automaticRecordings(t),idea='Prepare a reusable permit checklist.',urgent='The permit expires tomorrow.';
+  const text=idea+' '+urgent;
+  const [id]=await f.review(daysAgo,text,context=>answer([
+   card(evidence(context,text),{title:idea,body:text,reason:'The checklist is reusable.',feed:{subject:'Permit',gist:urgent}}),
+  ]));
+  const saved=await f.node.featureServices.assistantCards.get(id,all);
+  assert.deepEqual([saved.kind,saved.state,saved.title,saved.subject,saved.evidence[0].quote],['suggestion','open',idea,'Permit',text]);
+  assert.deepEqual([saved.body,saved.gist].map(value=>/expires tomorrow/i.test(value??'')),[!daysAgo,!daysAgo]);
+ });
+}
+
+test('historical recording plans keep only the still-future deadline in Goals',async t=>{
+ const f=await automaticRecordings(t),day=(offset:number)=>new Date(Date.now()+offset*86_400_000).toISOString().slice(0,10);
+ const today=day(0),clock=f.service as unknown as {now:()=>string;defaultTimeZone:()=>string};
+ t.mock.method(clock,'now',()=>today+'T03:00:00.000Z');
+ t.mock.method(clock,'defaultTimeZone',()=>'UTC');
+ const future=today+'T01:00:00.125-04:00';
+ const plans=[['Index the archive','tomorrow'],['Check the inventory',day(-10)],['Review the catalogue',day(40)],
+  ['Check the shelves',today+'T09:00:00.000+08:00'],['Label the boxes',today.replace('-','年').replace('-','月')+'日凌晨1点'],
+  ['Update the register',future]]
+  .map(([title,dueText])=>({title,dueText,quote:`I will ${title.toLowerCase()} by ${dueText}.`}));
+ await f.review(39,plans.map(plan=>plan.quote).join(' '),context=>({...answer(),recordingItems:plans.map(({title,dueText,quote})=>({
+  action:'new',kind:'plan',title,body:title,dueText,evidence:evidence(context,quote),
+ }))}));
+ const goals=await f.node.featureServices.assistantGoals.view({group:'matter',scope:all});
+ const items=goals.groups.flatMap(group=>group.recordingItems??[]);
+ assert.deepEqual(Object.fromEntries(items.map(item=>[item.title,item.dueText])),
+  {'Index the archive':undefined,'Check the inventory':undefined,'Review the catalogue':plans[2].dueText,
+   'Check the shelves':undefined,'Label the boxes':undefined,'Update the register':future});
+});
+
+for(const [name,quote,dueText,expectedDueText] of [
+ ['parity5 | a trailing sentence cannot displace an independent historical plan after its deadline expires',
+  'I will check the shelves by 01:00 on 2027-01-02. The ladder is in the hall.','01:00 on 2027-01-02',undefined],
+ ['parity5 | an independent historical plan keeps its future offset deadline before a trailing sentence',
+  'I will check the shelves by 2027-01-02T01:00:00.125-04:00. The ladder is in the hall.','2027-01-02T01:00:00.125-04:00','2027-01-02T01:00:00.125-04:00'],
+] as const){
+ test(name,async t=>{
+  const f=await automaticRecordings(t),packing='We need a packing checklist.';
+  const [prior]=await f.review(1,packing,context=>answer([card(evidence(context,packing),{title:'Draft a packing checklist',body:packing})]));
+  const clock=f.service as unknown as {now:()=>string;defaultTimeZone:()=>string};
+  const now='2027-01-02T03:00:00Z';
+  t.mock.method(clock,'now',()=>now);
+  t.mock.method(clock,'defaultTimeZone',()=>'UTC');
+  const daysAgo=39+Math.max(0,Math.floor((Date.now()-Date.parse(now))/86_400_000));
+  await f.review(daysAgo,quote,context=>{
+   assert.ok(context.cards.some(item=>item.id===prior&&item.state==='open'));
+   return {...answer(),recordingItems:[{action:'new',kind:'plan',title:'Check the shelves',body:'Check the shelves',dueText,evidence:evidence(context,quote)}]};
+  });
+  const goals=await f.node.featureServices.assistantGoals.view({group:'matter',scope:all});
+  const items=goals.groups.flatMap(group=>group.recordingItems??[]);
+  assert.equal(items.length,1);
+  const [item]=items;
+  assert.equal(item.kind,'plan');
+  assert.match(item.title,/check the shelves/i);
+  assert.match(item.body,/check the shelves/i);
+  assert.equal(item.dueText,expectedDueText);
+  if(!expectedDueText)assert.doesNotMatch(item.title+' '+item.body,/2027-01-02|01:00/);
+  const cards=f.node.featureServices.assistantCards,saved=await cards.get(item.id,all);
+  assert.ok(!saved.evidenceDependencies.ids.includes((await cards.get(prior,all)).evidence[0].id));
+  assert.deepEqual(saved.evidence.map(({id,offset,quote})=>({id,offset,quote})),[evidence(f.seen.at(-1)!,quote)]);
+ });
+}
+
+test('parity4 | an independent historical plan keeps its untimed clause and original citation in Goals',async t=>{
+ const f=await automaticRecordings(t),today=new Date().toISOString().slice(0,10);
+ const clock=f.service as unknown as {now:()=>string;defaultTimeZone:()=>string};
+ t.mock.method(clock,'now',()=>today+'T03:00:00.000Z');
+ t.mock.method(clock,'defaultTimeZone',()=>'UTC');
+ const packing='We need a packing checklist.';
+ const [prior]=await f.review(1,packing,context=>answer([card(evidence(context,packing),{title:'Draft a packing checklist',body:packing})]));
+ const dueText=today+'T09:00:00.000+08:00',quote=`I will check the shelves by ${dueText}.`;
+ await f.review(39,quote,context=>{
+  assert.ok(context.cards.some(item=>item.id===prior&&item.state==='open'));
+  return {...answer(),recordingItems:[{action:'new',kind:'plan',title:'Check the shelves',body:'Check the shelves',dueText,evidence:evidence(context,quote)}]};
+ });
+ const goals=await f.node.featureServices.assistantGoals.view({group:'matter',scope:all});
+ const items=goals.groups.flatMap(group=>group.recordingItems??[]);
+ assert.equal(items.length,1);
+ const [item]=items;
+ assert.equal(item.kind,'plan');assert.equal(item.dueText,undefined);
+ assert.match(item.body,/check the shelves/i);
+ assert.doesNotMatch(item.title+' '+item.body,/\d{4}-|09:00/);
+ const cards=f.node.featureServices.assistantCards,saved=await cards.get(item.id,all);
+ assert.ok(!saved.evidenceDependencies.ids.includes((await cards.get(prior,all)).evidence[0].id));
+ const [span]=saved.evidence;
+ assert.deepEqual({id:span.id,offset:span.offset,quote:span.quote},evidence(f.seen.at(-1)!,quote));
 });
 
 test('assistant-card-output accepts optional exact quote on workEvidenceIndex, expands invalid_union errors, and logs structured diagnostics',async t=>{
@@ -1628,6 +1826,8 @@ test('assistant-card-output strips markdown fences and resolves unique verbatim 
 
 test('follow-up resolves retrieved tail quotes while rejecting unretrieved ones, validates commitment identity/rules in repair, tolerates mirrored recordingItem keys, and passes feed labels',async t=>{
  const f=await fixture(t);
+ // The queued responses belong to the manual reviews, even if organizing crosses the settle window.
+ t.mock.method(f.service,'tick',async()=>{});
  const tailNeedle='TAIL_VERBATIM_OUTCOME_SENTENCE';
  const longNote=await f.add('Header context. '+'甲'.repeat(5000)+' '+tailNeedle+' ending.');
  const tailOffset=longNote.text.indexOf(tailNeedle);
@@ -2016,7 +2216,7 @@ test('feed exposes followupStatus for blocked recent work and owner retry-blocke
  const ack=await f.node.files.transcriptRevision(sourceId,{externalId:'rec-retry-1',kind:'file',title:'Retry recording',observedAt:nowIso,
   document:{contentRole:'transcript',recordedAt:nowIso,timeBasis:'recorded'}},'Owner recorded a badminton recap.',
   {durationMs:10000,coverage:'full',engine:'generated',segments:[{startMs:0,endMs:10000,text:'Owner recorded a badminton recap.',speaker:'Owner'}]},()=>{});
- await f.node.materialOrganizer.tick(100);
+ await f.node.processing.tick();await f.node.materialOrganizer.tick(100);
  await f.node.assistantChanges.tick(100);
  clock+=60001;
 

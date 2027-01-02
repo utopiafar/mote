@@ -1,4 +1,5 @@
 import type {CaptureRecord} from '@mote/shared';
+import {Temporal} from '@js-temporal/polyfill';
 import {directCalendarClaim} from './chat-calendar-answer.js';
 import {materialId} from './materials.js';
 import {outsideQuotations} from './memory-attribution-proof.js';
@@ -39,6 +40,62 @@ function cutoff(text:string){
  const compact=text.replace(/\s+/gu,'');
  const field=/截止(?:日期|时间)?[为是到至:]?((?:\d|[今明后][天日晚]|[本下这]?(?:周|星期)).*)$/u.exec(compact);
  if(field)return {subject:compact.slice(0,field.index),limit:field[1]!};
+}
+
+const sentenceBoundary=/(?<=[。！？])|(?<=[.!?])\s+|\n+/u;
+
+/** Only an explicit calendar date can keep an old quoted deadline live.
+ * Resolve a day in the owner's zone, without rolling invalid dates forward. */
+function reviewDeadline(text:string,timeZone:string,selected?:string){
+ const date=/(?<!\d)(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?/u.exec(text);
+ if(!date)return;
+ try{
+  const day=Temporal.PlainDate.from({year:+date[1]!,month:+date[2]!,day:+date[3]!},{overflow:'reject'});
+  // Never turn an unparsed clock or offset into a date-only deadline.
+  const prefix=text.slice(0,date.index),before=/(?:^|\s)(\d{1,2}:\S+)\s+(?:on\s+)?$/iu.exec(prefix);
+  let tail=text.slice(date.index+date[0].length).trimEnd().replace(/(?:之前|前|截止|到期)?[.。!！]?$/u,'').trimEnd();
+  // Even a zero offset or fractional part must be present in the selected timestamp.
+  if(selected&&!selected.includes((before?.[0].trimStart()??'')+date[0]+tail))return;
+  if(before){
+   if(tail)return;
+   tail='T'+before[1];
+  }else if(/\d[:：]\d|\d\s*(?:[点时]|[ap]\.?m\b)/iu.test(prefix))return;
+  if(!tail)return day.add({days:1}).toZonedDateTime(timeZone).epochMilliseconds;
+  const clock=/^(?:T|\s+)(\d{1,2})(:\d{2}(?::\d{2}(?:\.\d{1,9})?)?)(Z|[+-]\d{2}:\d{2})?$/iu.exec(tail);
+  if(!clock)return;
+  const time=Temporal.PlainTime.from(clock[1]!.padStart(2,'0')+clock[2]);
+  const zone=clock[3]?.toUpperCase()==='Z'?'UTC':clock[3]??timeZone;
+  return day.toPlainDateTime(time).toZonedDateTime(zone,{disambiguation:'reject'}).epochMilliseconds;
+ }catch{return;}
+}
+
+export function futureReviewDate(text:string|undefined,now:number,timeZone='UTC',quote?:string){
+ if(!text)return false;
+ const at=reviewDeadline(text,timeZone);
+ if(at===undefined||!(at>now))return false;
+ if(quote===undefined)return true;
+ const cited=quote.split(sentenceBoundary).filter(part=>part.includes(text));
+ return cited.length>0&&cited.every(part=>reviewDeadline(part,timeZone,text)===at);
+}
+
+/** A statement can be verbatim and still be out of date. Only edit display
+ * prose, never the original quote or evidence offsets. */
+export function historicalReviewText(text:string,now:number,timeZone?:string,keepPlan=false){
+ const keep=(part:string)=>{
+  if(/\b(?:urgent(?:ly)?|immediately|overdue|asap|today|tonight|tomorrow|yesterday|this (?:week|month)|next (?:week|month))\b|立刻|马上|尽快|紧急|逾期|[今明后昨][天日晚]|[本下这](?:周|星期)/iu.test(part))return false;
+  if(/\b(?:expires?|expired|expiring|due|deadline|by (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{4}|\d{1,2}:\d{2}))\b|截止|过期|失效|到期/iu.test(part))
+   return futureReviewDate(part,now,timeZone);
+  return true;
+ };
+ return text.split(sentenceBoundary).flatMap(part=>{
+  if(keep(part))return [part];
+  if(!keepPlan)return [];
+  // Restore the untimed clause in place, before any following sentence.
+  const cutoff=part.search(/\s+by\s+(?:\d{4}[-/.年]|\d{1,2}:\d{2})/iu);
+  if(cutoff<=0)return [];
+  const clause=part.slice(0,cutoff);
+  return keep(clause)?[clause+(part.match(/[.!?。！？]$/u)?.[0]??'')]:[];
+ }).join(' ').trim();
 }
 function supportedCutoff({subject,limit}:NonNullable<ReturnType<typeof cutoff>>,originals:ReadonlySet<string>){
  // A field can put the object before the verb. The original must give

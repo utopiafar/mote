@@ -1,8 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type {Commitment} from '@mote/shared';
+import {futureReviewDate} from '../src/assistant-review-facts.js';
 import {currentInstructionFixture,taskResult,until} from './fixtures/current-owner-instruction.js';
 import {activity,followupFixture,obligation,offer,proof} from './fixtures/proactive-followup.js';
+
+test('parity4 | an expired clock before the date cannot inherit the whole day',()=>{
+ const future=(text:string)=>futureReviewDate(text,Date.parse('2027-01-02T03:00:00Z'),'UTC');
+ assert.equal(future('2027-01-02'),true);
+ assert.equal(future('2027-01-02T01:00:00.125-04:00'),true);
+ assert.equal(future('01:00 on 2027-01-02'),false);
+});
 
 test('a private leave email can use the owner’s voice without sending anything',async t=>{
  const goal='帮我给经理起草一封请两天假的邮件，只写草稿，不要发送。';

@@ -5,7 +5,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { buffer } from 'node:stream/consumers';
 import { EvidenceStore as Store, sha256 } from '../src/evidence-store.js';
+import { findCanonicalDuplicateCapture } from '../src/cross-source-dedup.js';
 import { MaterialStore } from '../src/materials.js';
 import { SourcePipelineRuntime } from '../src/source-pipelines.js';
 import { SourceStore } from '../src/sources.js';
@@ -17,6 +19,7 @@ import { FactStreamReader } from '../src/fact-stream.js';
 import { ContextReadService } from '../src/context-read-service.js';
 import { createMoteContextPort } from '../src/plugins/plugin-context-service.js';
 import { testScope } from './fixtures/plugin-scope.js';
+import { followupFixture } from './fixtures/proactive-followup.js';
 
 function makeDir(t: test.TestContext): string {
   const dir = mkdtempSync(join(tmpdir(), 'mote-ingest-conv-'));
@@ -311,4 +314,95 @@ test('all 6 audio ingest paths unify into blob modality with dedup and pre-provi
   assert.equal(all.length, 5, '5 distinct canonical audio blobs (ZIP duplicate collapsed)');
   const cloudItem = all.find(i => i.id === cloudRec.id)!;
   assert.match(cloudItem.contentText, /Ship the unified ingest pipeline/);
+});
+
+async function textImports(t: test.TestContext) {
+  const f = await followupFixture(t, () => ({}));
+  const text = 'Generated workshop notes for Friday.';
+  const file = (name: string, body = text) => ({ name, dataBase64: Buffer.from(body).toString('base64') });
+  const upload = async (...files: ReturnType<typeof file>[]) => {
+    const response = await f.request('POST', '/api/imports', { processing: 'automatic', files });
+    assert.equal(response.statusCode, 202, response.body);
+    const { id } = response.json();
+    await f.node.importServices.importTasks.get(id);
+    const job = await f.node.imports.get(id);
+    assert.equal(job.status, 'completed', job.error);
+    return job;
+  };
+  return { f, file, upload, text };
+}
+
+test('parity3 automatic review skips a renamed .txt copy but keeps different bytes with the same decoded text', async t => {
+  const { f, file, upload, text } = await textImports(t);
+  const first = await upload(file('a.txt'));
+  await f.review(...first.captureIds);
+  const second = await upload(file('b.txt'), file('bom.txt', '\uFEFF' + text));
+  assert.notEqual(second.sourceId, first.sourceId);
+  assert.deepEqual((await f.node.store.evidence(second.captureIds)).map(r => r.ocrText), [text, text]);
+  await f.review(...second.captureIds);
+
+  const seen = f.contexts.flatMap(c => c.materials as { title: string; changed: boolean }[]);
+  assert.deepEqual(seen.filter(m => m.changed).map(m => m.title), ['a.txt', 'bom.txt']);
+  assert.ok(!seen.some(m => m.title === 'b.txt'), 'the copy must also stay out of catalog context');
+});
+
+test('parity4 | an excluded first upload leaves one authorized copy for review and catalog context', async t => {
+  const { f, file, upload } = await textImports(t);
+  const first = await upload(file('a.txt'));
+  await f.review(...first.captureIds);
+  await f.authorize('exclude', [first.sourceId]);
+  const second = await upload(file('b.txt'));
+  await f.review(...second.captureIds);
+  const third = await upload(file('c.txt'));
+  assert.equal(new Set([first.sourceId, second.sourceId, third.sourceId]).size, 3);
+  assert.equal(third.captureIds.length, 1);
+  // A distinct change still opens a review, so a skipped copy can leak back into the catalog.
+  const note = await f.note('Generated independent workshop update.');
+  await f.review(...third.captureIds, note.id);
+  const files = f.contexts.slice(1).flatMap(c => c.materials as { title: string; changed: boolean }[])
+    .filter(m => m.title.endsWith('.txt'));
+  assert.deepEqual(files.filter(m => m.changed).map(m => m.title), ['b.txt']);
+  assert.ok(files.every(m => m.title === 'b.txt'), 'neither the excluded original nor the third copy belongs in context');
+});
+
+test('parity3 a legacy duplicate transcript paused at startup recovers extraction on resume without restarting', async t => {
+  const dir = makeDir(t);
+  const store = await openTestStore(dir);
+  const sources = new SourceStore(store), files = new FileStore(store, sources);
+  let processing: FileProcessing | undefined;
+  t.after(async () => { await processing?.close(); await files.close(); await store.close(); rmSync(dir, { recursive: true, force: true }); });
+  sources.capabilities.register('generated.recordings', { lifecycle: 'continuous', discovery: 'provider-list', listening: 'polling', readOriginal: 'explicit-provider-read', synchronization: 'revisions', externalWrite: false });
+  await sources.register({ id: 'provider', name: 'Generated recordings', kind: 'generated.recordings', deviceId: 'provider', platform: 'import', retention: 'archive' });
+  await sources.register({ id: 'folder', name: 'Generated folder', kind: 'local-files', deviceId: 'mac', platform: 'macos', retention: 'archive' });
+  const text = 'Generated recording transcript.', allow = () => {};
+  const { id } = await files.transcriptRevision('provider', {
+    externalId: 'call', kind: 'file', title: 'Call', observedAt: '2026-10-10T10:00:00Z', deleted: false, document: { contentRole: 'transcript' },
+  }, text, { durationMs: 1000, coverage: 'full', segments: [{ startMs: 0, endMs: 1000, text }] }, allow);
+  const bytes = await buffer(files.bytes(id));
+  const { uploadId } = await files.begin({ sourceId: 'folder', previousRevision: null, relativePath: 'call.json',
+    item: { externalId: 'call.json', title: 'call.json', revision: '1', observedAt: '2026-10-09T10:00:00Z', kind: 'file', layer: 'original', text: '', mimeType: 'application/json' },
+    sizeBytes: bytes.length, sha256: sha256(bytes) }, allow);
+  await files.part(uploadId, 0, bytes, allow);
+  const canonical = await files.commit(uploadId, allow);
+  assert.equal((await findCanonicalDuplicateCapture(store, id))?.canonicalCaptureId, canonical.id);
+
+  // The old summary poll superseded both stages despite the intact provider artifact.
+  const legacy = await store.db.run(`UPDATE pipeline_work_queue SET revision='superseded', content_text='superseded',
+    metadata_json=metadata_json||'{"error":"shadowed_duplicate"}'
+    WHERE kind='file_job' AND item_id=$1 AND current AND revision='succeeded' AND content_text='waiting'`, [id]);
+  assert.equal(legacy.changes, 1);
+  await sources.update('provider', { enabled: false });
+  processing = new FileProcessing(testScope(t), files);
+  await processing.initializeConfiguration();
+  await processing.prepare();
+  assert.equal(await files.readableFile(id), undefined);
+
+  await sources.update('provider', { enabled: true });
+  await sources.update('folder', { enabled: false });
+  assert.equal(await files.readableFile(id), id);
+  assert.equal(await findCanonicalDuplicateCapture(store, id), undefined);
+  await processing.prepare();
+  const { job } = await files.detail(id);
+  assert.equal(job?.state, 'succeeded');
+  assert.equal(job?.summary_state, 'superseded');
 });
