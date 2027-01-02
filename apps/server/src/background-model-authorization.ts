@@ -90,6 +90,14 @@ export class BackgroundModelAuthorization {
     const {revision,state,excludedSourceIds}=await this.state();
     return {revision,state,excludedSourceIds};
   }
+  /** A completed batch may still have an unpublished automatic review. Off
+   * drains it. Stop invalidates the admission, even if the switch reopened. */
+  async reviewAuthority(revision:number|undefined,batchId?:string){
+    if(!this.store.db.inTransaction)throw Error('Review publication requires a transaction');
+    const state=await this.state('share'),excluded=new Set(state.excludedSourceIds);
+    const withdrawn=!!batchId&&excluded.size>0&&[...await this.batchSourceIds(batchId)].some(id=>excluded.has(id));
+    return {stopped:(state.lastStopRevision??0)>(revision??0),excluded,withdrawn,current:state.state==='on'&&revision===state.revision};
+  }
   private put<V>(cache:Map<string,V>,key:string,value:V){
     this.store.db.stage(cache,key,value,()=>putBounded(cache,key,value));
   }

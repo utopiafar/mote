@@ -3355,7 +3355,7 @@
   "点子与目标过滤与归档策略": "Ideas & Goals filtering and archive policy",
   "控制历史资料回溯窗口、无进展卡片自动归档周期，以及 Coding 审查和重复文件的处理方式。": "Configure the historical backfill window, auto-archive age for inactive cards, Coding review gating, and cross-source duplicate handling.",
   "历史回溯窗口（天）": "Historical backfill window (days)",
-  "超过该天数的历史导入资料仅保留在搜索与记忆中，不自动生成点子或待确认问题。": "Historical imports older than this remain searchable and Memory-eligible without generating automatic Ideas or owner questions.",
+  "优先整理近期资料。更早的资料也可用于发现长期有用的点子和仍在进行的工作，不会触发过期提醒。": "Recent material gets priority. Older material can still surface lasting ideas and ongoing work without triggering outdated reminders.",
   "自动归档周期（天）": "Auto-archive period (days)",
   "无未来截止日期且无新进展的开放卡片超过该天数后自动归档，可随时一键恢复。": "Open cards with no future deadline and no recent updates are auto-archived after this many days and can be restored in one click.",
   "Coding 审查进入点子": "Coding reviews in Ideas",

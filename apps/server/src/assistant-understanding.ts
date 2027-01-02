@@ -26,6 +26,8 @@ export type AssistantUnderstandingProduct={
 };
 export type AssistantUnderstandingInput={
   material:MaterialRecord;
+  /** Direct members and text anchors only. Semantic parents remain disclosure dependencies. */
+  originalIds:string[];
   coverage:{extraction:FileCoverage;semantic:FileCoverage;semanticRanges:MaterialRange[]};
   products:AssistantUnderstandingProduct[];nextCursor:string|null;disclosureDependencies:EvidenceDependencies;sourceContextDependencies:SourceContextDeclaration[];
 };
@@ -275,7 +277,7 @@ export class AssistantUnderstandingReader {
     const disclosureDependencies:EvidenceDependencies={version:1,complete:context.complete&&products.every(product=>product.disclosureDependencies.complete),ids:[...new Set([...context.members,...context.anchors,...products.flatMap(product=>product.disclosureDependencies.ids)])]};
     const sourceContextDependencies=combineSourceContextDependencies([await this.contextPins([...context.members,...context.anchors],context.material),...products.map(product=>product.sourceContextDependencies)]);
     await this.revalidate(context,scope,sourceContextDependencies);
-    return {material:context.material,coverage:{extraction:extractionCoverage(context.material),semantic,semanticRanges:ranges},products,nextCursor,disclosureDependencies,sourceContextDependencies};
+    return {material:context.material,originalIds:[...context.members,...context.anchors],coverage:{extraction:extractionCoverage(context.material),semantic,semanticRanges:ranges},products,nextCursor,disclosureDependencies,sourceContextDependencies};
   }
   /** Explicit references are rejected rather than redirected to another version
    * or silently accepted outside this Material's authorized lineage. */

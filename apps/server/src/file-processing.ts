@@ -29,6 +29,7 @@ import {MediaExecutionCalls,isMediaInterruption,readMediaExecutionFact,eraseMedi
 import {MEDIA_CATALOG,mediaModelIdentities,type MediaAssets} from './media-assets.js';
 import type {MediaPreparation} from './media-preparation.js';
 import {fileAttachmentAvailable} from './file-attachments.js';
+import {visibleCaptureSql} from './file-access.js';
 import {withinEvidenceScope} from './evidence-reader.js';
 import {TaskRecords} from './task-records.js';
 import {alignDialogue,applySemanticGroups,turnGroupingPrompt} from './file-dialogue.js';
@@ -1007,9 +1008,35 @@ export class FileProcessing {
     const overrideRow=await db.get("SELECT COUNT(*) n,COALESCE(MAX(updated_at)::text,'') u FROM file_control_state WHERE kind IN ('file_semantic_withdrawal','file_diarization_override')") as {n:number;u:string};
     return `${summaryRow.n}:${summaryRow.s}|${transcriptRow.n}:${transcriptRow.s}|${chunkRow.n}:${chunkRow.m}|${overrideRow.n}:${overrideRow.u}`;
   }
+  private repairedTranscriptEpoch?:number;
+  private async recoverShadowedTranscripts(){
+    const epoch=this.files.sources.authorityEpoch();
+    if(this.repairedTranscriptEpoch===epoch)return;
+    // Older duplicate suppression marked both stages superseded. Only repair
+    // a current provider extraction with its own intact, complete artifact.
+    const restored=await this.files.store.db.transaction(async tx=>{
+      const rows=await tx.all<{item_id:string}>(`WITH candidates AS (
+        SELECT j.id FROM pipeline_work_queue j JOIN items i ON i.id=j.item_id
+        WHERE j.kind='file_job' AND j.current AND j.revision='superseded' AND j.content_text='superseded'
+          AND j.metadata_json @> '{"stage":"complete","error":"shadowed_duplicate"}'
+          AND i.fingerprint IS NOT NULL AND i.deleted_at IS NULL AND NOT i.privacy_excluded AND i.canonical_item_id IS NULL
+          AND ${visibleCaptureSql(this.files.store.db,'i',true)}
+          AND EXISTS(SELECT FROM file_control_state h WHERE h.kind='file_head' AND h.current AND h.item_id=j.item_id)
+          AND EXISTS(SELECT FROM item_outputs a WHERE a.item_id=j.item_id AND a.kind='file_artifact' AND a.current
+            AND a.revision='transcript' AND a.metadata_json @> '{"providerSupplied":true,"complete":true,"coverage":"full"}')
+        ORDER BY j.id LIMIT 8 FOR UPDATE OF j
+      ) UPDATE pipeline_work_queue SET revision='succeeded',updated_at=now()
+        WHERE id IN (SELECT id FROM candidates) RETURNING item_id`);
+      if(rows.length)await writeChanges(tx,rows.map(row=>row.item_id),'upsert');
+      return rows.length;
+    });
+    // A previously paused provider can become readable without a restart.
+    if(restored<8)this.repairedTranscriptEpoch=epoch;
+  }
   /** Intake discovery only; all claims, retry waits and provider execution live in the engine. */
   async prepare(){
     if(this.closing||this.stopping||this.engine.closed)return [];
+    await this.recoverShadowedTranscripts();
     await this.recoverKnownMediaFacts();
     await this.startMediaReconciliation();
     await this.imageControl?.prepare();
@@ -1055,8 +1082,16 @@ export class FileProcessing {
     const ordered=orderFileJobsDualLane(await asyncFilter((await selectDualLaneFileJobs(this.files.store.db,Date.now())),async job=>{
       if(await this.imageControl?.owns(job.captureId))return false;
       if(await isCaptureShadowed(this.files.store,job.captureId)){
-        await this.files.store.db.run("UPDATE pipeline_work_queue SET revision='superseded',content_text='superseded',metadata_json=metadata_json||jsonb_build_object('error','shadowed_duplicate'),updated_at=$1 WHERE id=$2 AND kind='file_job'",[new Date().toISOString(),fileJobId(job.captureId)]);
-        if(job.state!=='superseded')await recordUpsertChange(this.files.store.db,job.captureId);
+        // A provider transcript can already be complete when the summary
+        // reaches discovery. Suppression must not withdraw that extraction.
+        await this.files.store.db.transaction(async tx=>{
+          const changed=await tx.run(`UPDATE pipeline_work_queue SET
+            revision=CASE WHEN revision='waiting' THEN 'superseded' ELSE revision END,
+            content_text='superseded',metadata_json=metadata_json||'{"error":"shadowed_duplicate"}',updated_at=now()
+            WHERE id=$1 AND kind='file_job' AND current AND revision=$2 AND content_text='waiting'`,
+            [fileJobId(job.captureId),job.state]);
+          if(changed.changes)await writeChanges(tx,[job.captureId],'upsert');
+        });
         return false;
       }
       return true;

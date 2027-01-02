@@ -281,6 +281,9 @@ export class AssistantGoals {
     const activeCommitments=await this.commitmentPage({kind:'all'});
     for(const item of activeCommitments){
      if(item.status!=='pending_confirmation')continue;
+     // A newly discovered commitment may cite an older original. Keep its
+     // actual event time and give the owner a full window to review it.
+     if(nowMs-Date.parse(item.createdAt)<maxAgeMs)continue;
      if(await this.followed(item.id))continue;
      if(item.deadline?.at){
       const dueMs=Date.parse(item.deadline.at);
